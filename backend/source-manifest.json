@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "snapshot_date": "2026-11-02",
+  "snapshot_date": "2026-12-05",
   "origin": "Maintained local source snapshot; no profiles, credentials, binaries or historical reports.",
   "status": "experimental_portable_source_snapshot",
   "live_installation_modified": false,
@@ -24,10 +24,11 @@
     },
     {
       "path": "environment_watchdog.py",
-      "upstream_sha256": "401f523c2f11cc26d92ca255ebbd0e634708453a81a636fcb0c1b38266e4574d",
-      "published_sha256": "efbb58709fb942544fca9ea514b5fe9fb749f3b7e2ccc618ff9a68d160492785",
+      "upstream_sha256": "5f857c10088de1f6fe11cc123befd1c3ca4e32b5859aadde875a289cf7d527f6",
+      "published_sha256": "5f857c10088de1f6fe11cc123befd1c3ca4e32b5859aadde875a289cf7d527f6",
       "changes": [
-        "Denver timezone and manual Edge/Brave process-policy support; author network identifiers replaced by installation-local empty allowlist where applicable"
+        "Denver timezone and manual Edge/Brave process-policy support; author network identifiers replaced by installation-local empty allowlist where applicable",
+        "Replace DevTools UIA poll-live subprocess with in-process Electron policy, live renderer metadata, Win32 timezone, and NtQueryInformationProcess argument verification"
       ]
     },
     {
@@ -40,10 +41,11 @@
     },
     {
       "path": "claude_browser_launch.py",
-      "upstream_sha256": "eaa9245783dd8caddb2acf24d4d5fda38673602b16f3c8453f463896d1d47041",
-      "published_sha256": "759ffbc561b2aadf9a4c9db7ad652aeb163d276e928f427c0d1b6d02f2b382ca",
+      "upstream_sha256": "4adf2435b8cfef1021502f4252e327ef6372cd25a74c0841a68d935cf696c672",
+      "published_sha256": "69f4b35d8ccd136248a209562eb4f4988195733dc43fb5e03418b12aee38a9bc",
       "changes": [
-        "Denver timezone and manual Edge/Brave process-policy support; author network identifiers replaced by installation-local empty allowlist where applicable"
+        "Denver timezone and manual Edge/Brave process-policy support; author network identifiers replaced by installation-local empty allowlist where applicable",
+        "Add user-facing message for edge_runtime_unavailable"
       ]
     },
     {
@@ -82,26 +84,29 @@
     },
     {
       "path": "native-launcher/native_desktop_launch.py",
-      "upstream_sha256": "1198f8b35aa4e448b7cc818ff0a4b6611b32eeafc064fff992c50226429e81d2",
-      "published_sha256": "5bd4aa838378b4740b8abf8208048cb12d6bc4303e5c5ce706ed9baa4e6fe6f8",
+      "upstream_sha256": "169d66faac50438ba6521711a633735e8e7efb8d85c40a186dbf67a5459ff905",
+      "published_sha256": "1fab0b1912c5ca0aac29f95f405d168197f0e914b83e0c26406d10c5f7e08173",
       "changes": [
-        "Denver timezone and manual Edge/Brave process-policy support; author network identifiers replaced by installation-local empty allowlist where applicable"
+        "Denver timezone and manual Edge/Brave process-policy support; author network identifiers replaced by installation-local empty allowlist where applicable",
+        "Eliminate persistent DevTools window, add SharedAccess UDP 53 bootstrap and ingress_follow reboot hold recovery, port 6665 inspector flow, and PackageChanged guidance"
       ]
     },
     {
       "path": "native-launcher/native_rtc_policy.py",
-      "upstream_sha256": "fa7fb161927a3f54513477338dddc00fa11c1ede7c23b3cc7110c7273fd25068",
-      "published_sha256": "3e87341a6b61ae4b10cac4d8ebbce80ee1b5ff96320f92a3f34225ee136ac5f8",
+      "upstream_sha256": "fa66b7992885e7c34ede72b44c38a48847104597d35e73731261ad195395463e",
+      "published_sha256": "3fefe7613419ce0ecdb1a9437ab8e38a80e2a4c2c254198ef7c7b707c40b6a86",
       "changes": [
-        "Bind RTC output to validated local deployment; remove author-only path"
+        "Bind RTC output to validated local deployment; remove author-only path",
+        "Verify live renderer metadata alongside RTC policy, switch inspector port to 6665, derive exact Electron version from verified signed claude.exe, and retain portable bound_runtime_script"
       ]
     },
     {
       "path": "native-launcher/native_rtc_runtime.js",
-      "upstream_sha256": "c6e1b9859947674e977f7a0b1544605671d67ae1049856d07ce84dba0febac72",
-      "published_sha256": "7634955a6838a85f459774c61cdc2eb10db80147487d63f9e8962f875baace18",
+      "upstream_sha256": "20e3b6d55c4c20da636a3d21e6ef03fb80d1aa2ace35a4b28eb9d0241b89d646",
+      "published_sha256": "bb3d320a6606c2406feb86e177dabe8fde9340381360580230a3765dbdcb520c",
       "changes": [
-        "Bind RTC output to validated local deployment; remove author-only path"
+        "Bind RTC output to validated local deployment; remove author-only path",
+        "Add bounded 250ms read-only executeJavaScript renderer metadata polling and Windows rename retry while preserving __CLAUDE_GUARD_RTC_OUTPUT__ binding"
       ]
     },
     {
@@ -112,17 +117,20 @@
     },
     {
       "path": "native-launcher/DevToolsUi.cs",
-      "upstream_sha256": "be8260067ddd0ddd683cbf5aa068da43f0738783438099654847ed8d3a54ebd2",
-      "published_sha256": "406ea5772d7e926c7e70aa2af771b35c6fc26c4abee400e0a39c1ebbbe48a2fc",
+      "upstream_sha256": "e0243b08225149947e78b9652c5e4fa651e662963ef07db2d27d9b233707b8ae",
+      "published_sha256": "6daf49db7964700a78b20c1ceee72fbd20d11840e75dd7f5c68e43bc7ede6e98",
       "changes": [
-        "No personal public-IP RTC exceptions; raw public candidates outside policy"
+        "No personal public-IP RTC exceptions; raw public candidates outside policy",
+        "Add reload-main local-shell command, Denver coordinates, bounded MTA ReadLive safety wrapper, and keep NetworkAddressClassifier sanitized without personal IPs"
       ]
     },
     {
       "path": "native-launcher/MainInspectorUiCandidate.cs",
-      "upstream_sha256": "81e01ae61f9e129e38846bc29c6bda9d2f6c88c4f7a7276020880f92d3cc040a",
-      "published_sha256": "158f8618bd24485aef8c97e4902f5f5b24a0c19da2d3e82707b0d2c25d30e237",
-      "changes": []
+      "upstream_sha256": "d3ee801f76c0c27cb4c356fd30b87065e117e7bf17d6616cf944c33013b61220",
+      "published_sha256": "60f04cf4a870ee09ceb651d792e85699dfaece32f7b7c9936891a7ad5affb1ed",
+      "changes": [
+        "Support Claude 18.x localhost:6665 menu label, local-shell menu/reload buttons, and OK/确定 modal detection"
+      ]
     },
     {
       "path": "native-launcher/MainInspectorMenuDiagnostic.cs",
@@ -187,12 +195,13 @@
     },
     {
       "path": "native-launcher/test_native_launch.py",
-      "upstream_sha256": "381dac68e7a40d1a79375ce8b66beb1c400a47608559d59de1a167d4880d6255",
-      "published_sha256": "5dc285ab0e888a8374ed79c521842ed0d3ef5b3ac8b26ce43f3284e1a2c831e0",
+      "upstream_sha256": "176fcffc3fcafe632db2d5320b0b72ced44564d673aee2171d42d83bae3605f5",
+      "published_sha256": "267f9e60974df0a293e2bbd58c849e0ce367f74174291446f421c5b57da6bf3e",
       "changes": [
         "Personal IP fixture replaced with documentation IP where applicable; offline fixtures only",
         "Offline fixtures updated to current source contracts: native RTC proof, bounded held probes, native browser metadata and required language flags",
-        "Synchronize Denver seasonal offsets and offline fixtures in retained compatibility paths"
+        "Synchronize Denver seasonal offsets and offline fixtures in retained compatibility paths",
+        "Update offline fixtures to port 6665, no-DevTools cold start, and Denver metadata contracts using documentation IP 192.0.2.10"
       ]
     },
     {
@@ -205,11 +214,12 @@
     },
     {
       "path": "native-launcher/test_scoped_launch_environment.py",
-      "upstream_sha256": "3d9a7f919bb1bf145f6392bc1852011d9b2f745504cc9f98c0989951f8d90a7d",
-      "published_sha256": "dc1716d42c9cab93f738d7c424b2246a8844c011f192074a5aab7f44b25d1889",
+      "upstream_sha256": "019526f52cb2de0a72688d46eed39bf53371096d350b09902a0145df2ff97f25",
+      "published_sha256": "019526f52cb2de0a72688d46eed39bf53371096d350b09902a0145df2ff97f25",
       "changes": [
         "Personal IP fixture replaced with documentation IP where applicable; offline fixtures only",
-        "Synchronize Denver seasonal offsets and offline fixtures in retained compatibility paths"
+        "Synchronize Denver seasonal offsets and offline fixtures in retained compatibility paths",
+        "Update offline fixtures for America/Denver and removal of CLAUDE_DEV_TOOLS=undocked"
       ]
     },
     {
@@ -257,10 +267,11 @@
     },
     {
       "path": "manual_browser_launch.py",
-      "upstream_sha256": "13dfa1e8d4783ac49dcf839d3834c1065018daf5a42c97778f0628b7688ab101",
-      "published_sha256": "3b015bbf92cec1c07c70898eaf315e894bc7bbc0cef6540e4f5b507d6692e6d0",
+      "upstream_sha256": "2ceab97b7b24ad3684d3dad41e1e86ff976f59bbe9244ee2fb8e925af9077ee1",
+      "published_sha256": "d6a111dbf05a00c905dd9eae1669f31dd60f1903e67ed1950d531661340fb3a9",
       "changes": [
-        "Denver timezone and manual Edge/Brave process-policy support; author network identifiers replaced by installation-local empty allowlist where applicable"
+        "Denver timezone and manual Edge/Brave process-policy support; author network identifiers replaced by installation-local empty allowlist where applicable",
+        "Retry transient lease IO/lock blips in heartbeat thread, guard empty CommandLine, and verify Edge executable availability"
       ]
     },
     {
@@ -273,18 +284,20 @@
     },
     {
       "path": "claude_brave_launch.py",
-      "upstream_sha256": "2e4b46aa9e9d2251a1144aefdf30bdeaad1e592c2e421b534a8c07a287cd150e",
-      "published_sha256": "8ccddd97b9d7530ad0c9f5e0a588c2d041a7184e509b0328c4fc101c0ccb6752",
+      "upstream_sha256": "ea7b6e77f06ae6af787f44219abd499a52d2ea0c0f21888b46318705c936be60",
+      "published_sha256": "acdb55916513e0dfe0d3a26b43022302203c81ee9e1de7f57eb71d1fdcc10fea",
       "changes": [
-        "Denver timezone and manual Edge/Brave process-policy support; author network identifiers replaced by installation-local empty allowlist where applicable"
+        "Denver timezone and manual Edge/Brave process-policy support; author network identifiers replaced by installation-local empty allowlist where applicable",
+        "Surface exact installed vs registered Brave version mismatch with pointer to package refresh helper"
       ]
     },
     {
       "path": "brave_browser_launch.py",
-      "upstream_sha256": "9951724ce6509d1e526c39b8d71dfc453a69ed657de9e78f243b0b6ed8faa52c",
-      "published_sha256": "5ee89096ac6c05c65abddf6ffeba59c83f5867313dc66425b3b07873df214099",
+      "upstream_sha256": "668778184c7c787a83ce013a031681aeebfc775b149f7da0a9be689d88100c9f",
+      "published_sha256": "da4f7432b77e60388ac88ada313edab117dc264faa490c30658ae7c4a53e44b3",
       "changes": [
-        "Denver timezone and manual Edge/Brave process-policy support; author network identifiers replaced by installation-local empty allowlist where applicable"
+        "Denver timezone and manual Edge/Brave process-policy support; author network identifiers replaced by installation-local empty allowlist where applicable",
+        "Retry transient lease IO/lock blips in heartbeat thread and guard empty CommandLine during profile check"
       ]
     },
     {
@@ -333,6 +346,22 @@
       "published_sha256": "300b2b867f0a06cd6efd68f7f341ba644c2e7f9153cca8e3796b3a85b8d61d1f",
       "changes": [
         "Portable offline runtime-output binding fixture"
+      ]
+    },
+    {
+      "path": "wfp/refresh_claude_package.py",
+      "upstream_sha256": null,
+      "published_sha256": "fe2ef2b0c7f583f66fe7d69fadeb4a3a296e1d1310c1c1a0e9088f7efac34d6a",
+      "changes": [
+        "Portable fail-closed Claude MSIX WFP rule & Brave binary refresh helper; resolves root dynamically and verifies helper hashes via build-result.json or wfp/helper-manifest.json"
+      ]
+    },
+    {
+      "path": "native-launcher/test_stability_fixes.py",
+      "upstream_sha256": null,
+      "published_sha256": "a8515d7562d4c10f14e25428cea3d982abf86bbd0bd141e8a19d8a6bc5f67af6",
+      "changes": [
+        "Portable offline fail-closed regression tests for in-process renderer metadata proof, dynamic Electron extraction, SharedAccess bootstrap, ingress hold recovery, and browser heartbeat retry"
       ]
     }
   ]

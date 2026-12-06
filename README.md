@@ -2,7 +2,7 @@
 
 Windows 上的 Claude 本地隐私与联网保护项目：提供 Codex Skill、可构建的桌面/隔离浏览器后端，以及现有保护的实时可视化面板。
 
-**Skill 1.3.0 · 独立 Brave 隐私入口、手动 Edge 入口、WebRTC 配置修复与丹佛时区。**
+**Skill 1.4.0 · 桌面端去 DevTools UIA 死锁（进程内实时环境核验 + 最小化常驻）、动态 Electron 版本核验、重启自恢复与一键版本刷新工具。**
 
 **[查看前后对比与最新实测](docs/before-after.md)**：使用最新 DNS 已加载完成的原图，分组对比网络泄露、语言设置和面板状态。
 
@@ -117,6 +117,11 @@ python -B -X utf8 detector/install_shortcut.py
 
 ## 本版兼容改进
 
+- **Skill 1.4.0 桌面端长时稳定性与版本自适配升级**：
+  - **彻底消除桌面版 75–90 秒 UIA 死锁断网**：不再拉起常驻 DevTools 窗口与每秒 `DevToolsUi.exe poll-live` 跨进程 UIA 轮询；改由哈希锁定的 Electron 主进程运行时在保留同步 `disable_non_proxied_udp` 策略的同时，每 250ms 通过官方只读 `executeJavaScript` 采集实时页面环境证明（`https://claude.ai`、顶层帧、`America/Denver`、`en-US`、冬夏令时 420/360），并由 `environment_watchdog.py` 在进程内结合 Win32 实时系统时区与 `NtQueryInformationProcess` 命令行参数四重校验，窗口最小化也可稳定运行（4 秒 TTL 与失败关闭不变）。
+  - **动态核验新版 Claude 内置 Electron 版本**：从已通过 WFP 与官方签名核验的 `claude.exe` 自动提取唯一 `Electron/X.Y.Z`（适配 Claude `18.35363.2.0` / Electron `45.6.1` 及后续升级），不再因硬编码旧 Electron 版本导致更新后无法启动。
+  - **开机重启自恢复与浏览器心跳容错**：修复 Windows `SharedAccess` 占 `0.0.0.0:53` 导致的开机 DNS 引导失败、修复 `ingress_follow.py` 跨重启残留锁的自动核验放行，并为 Brave/Edge 独立入口心跳增加瞬时文件锁重试与空命令行防护。
+  - **新增可移植版本刷新工具 `backend/source/wfp/refresh_claude_package.py`**：支持只读诊断、核验新版 Claude 全部 `.exe` 的 `Anthropic, PBC` 签名、编译自检版本专属 `DetailedWfpReadOnly.exe`、在持有 `hold.block` 与暂停 `CoworkVMService` 下原子刷新 WFP 规则并同步 `detector/wfp-audit.json`，同时支持 Brave 官方签名核验与 `brave-runtime.json` 更新。
 - **Skill 1.3.0** 增加 [Edge／Brave 手动入口工作流](references/manual-browsers.md)，区分桌面监控与普通手动浏览器；GitHub 版和本机安装版同步。
 - 独立 Brave 入口复用现有出口保护，使用 Brave 自带隐私功能；日常网页入口不附着 CDP／WebDriver、不注入反检测脚本。Edge 入口保留。
 - WebRTC 修复写入并实时核对独立 profile 的实际偏好；只靠启动参数或 Claude 域名策略可能漏掉其他网页。保留登录资料和其他偏好。
@@ -217,7 +222,7 @@ python -X utf8 scripts/desktop_cleanup.py
 
 DevTools 是 Claude 所用 Electron/Chromium 的内置开发者工具，不是本项目制作的。项目作者编写的是调用与验证它的启动、监控流程。相关接口见 [Electron 官方文档](https://www.electronjs.org/docs/latest/api/web-contents#contentsopendevtoolsoptions)。
 
-**新版手动 Edge／Brave 网页入口不使用 DevTools；桌面入口仍有独立依赖。** 是否需要附着、是否可最小化取决于实际部署的控制器。本机曾验证的方案依赖附着窗口，不能把这个结果当成所有设备的通用行为。主进程 Node Inspector 是另一种临时诊断接口，使用后应关闭，不能开放给局域网。公开 Skill 不会为其他人自动安装这套控制器；可审查并构建 [backend 源码](backend/README.md)，再按自己的机器部署验收。
+**新版手动 Edge／Brave 网页入口与 1.4.0 桌面入口在日常运行期均不再常驻 DevTools 窗口。** 1.4.0 桌面入口仅在冷启动离线阶段通过 Claude 官方主进程菜单临时启用本地 Node Inspector（`127.0.0.1:6665`）安装哈希锁定的原生 WebRTC 与只读页面元数据轮询运行时，随后立即关闭 `6665` 端口，不再依赖常驻 DevTools UIA 轮询；最小化与切后台可保持监控（具体稳定性仍取决于本机部署验收）。公开 Skill 不会为其他人自动安装这套控制器；可审查并构建 [backend 源码](backend/README.md)，再按自己的机器部署验收。
 
 日常使用从已验收的安全入口打开，不必每次清理登录；更新 Claude 后重新核对包和规则。运行中临时测不到出口不等于 IP 已变，按有效期执行暂停、复验与恢复；不要直接关闭保护，也不要宣称逐包零延迟。
 

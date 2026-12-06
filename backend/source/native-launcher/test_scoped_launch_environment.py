@@ -72,7 +72,7 @@ class ScopedLaunchEnvironmentTests(unittest.TestCase):
         env = original.call_args.kwargs['env']
         self.assert_expected(env)
         self.assertEqual(env['KEEP'], 'parent-value')
-        self.assertEqual(env['CLAUDE_DEV_TOOLS'], 'undocked')
+        self.assertNotIn('CLAUDE_DEV_TOOLS', env)
 
     def test_explicit_none_uses_inheritance_and_empty_env_stays_otherwise_empty(self):
         for supplied in (None, {}):

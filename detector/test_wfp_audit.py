@@ -208,6 +208,8 @@ class PanelIntegrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             live = fixture.fixture(temp)
             live.leases.NATIVE_BROWSER_MODE = 'native_process_policy_v1'
+            live.leases.BRAVE_BROWSER_MODE = 'brave_manual_browser_v1'
+            live.leases.NATIVE_BROWSER_MODES = ('native_process_policy_v1', 'manual_native_browser_v2', 'brave_manual_browser_v1')
             record = dict(fixture.record, kind='browser', verification_mode=live.leases.NATIVE_BROWSER_MODE,
                           source=str(Path(temp) / 'browser-source.json'))
             live.registrations = lambda: [record]
@@ -224,6 +226,8 @@ class PanelIntegrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             live = fixture.fixture(temp)
             live.leases.NATIVE_BROWSER_MODE = 'native_process_policy_v1'
+            live.leases.BRAVE_BROWSER_MODE = 'brave_manual_browser_v1'
+            live.leases.NATIVE_BROWSER_MODES = ('native_process_policy_v1', 'manual_native_browser_v2', 'brave_manual_browser_v1')
             record = dict(fixture.record, kind='browser', verification_mode='unrecognized',
                           source=str(Path(temp) / 'browser-source.json'))
             live.registrations = lambda: [record]

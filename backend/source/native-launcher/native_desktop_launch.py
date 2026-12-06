@@ -25,6 +25,7 @@ import queue
 import re
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import threading
@@ -40,9 +41,14 @@ HOLD_SCHEMA = 1
 EXPECTED_GATE = ('127.0.0.1', 17894)
 EXPECTED_CORE = ('127.0.0.1', 17895)
 EXPECTED_ORIGIN = 'https://claude.ai'
+EXCLUSIVE_DNS_STUB_SHA256 = '8405398f9eb09273e157f3044467c98c2c1e3f63c0c779b61cd08746eb177bc1'
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
 NATIVE_MONITOR_SWITCH = '--disable-backgrounding-occluded-windows'
+NATIVE_INSPECTOR_PORT = 6665
+NATIVE_INSPECTOR_START_SECONDS = 3.0
 HELPER_FOREGROUND_FLAG = '--foreground-grant-v2'
+HELD_FOREGROUND_RETRY_COMMANDS = frozenset(('disable-js', 'configure', 'verify', 'main-inspector'))
+HELPER_EXPLICIT_FOREGROUND_COMMANDS = HELD_FOREGROUND_RETRY_COMMANDS | {'arm-live'}
 HELPER_FOREGROUND_PROTOCOL = 'claude-foreground-grant-v2'
 HELPER_FOREGROUND_GO = 'CLAUDE_FOREGROUND_GRANTED_V2\n'
 HELPER_FOREGROUND_ALREADY = 'CLAUDE_ALREADY_TARGET_FOREGROUND_V2\n'
@@ -56,6 +62,8 @@ HELD_EXIT_ATTEMPT_BUDGET = 6.0
 MESSAGES = {
     'native_rtc_restart_required': '当前 Claude 会话未通过原生 WebRTC 保护验证。请保存工作并从 Claude 托盘完整退出，再点安全入口冷启动；登录资料会保留。',
     'native_rtc_setup_failed': '原生 WebRTC 保护未完成验证，已停止本次启动并保持网络限制。',
+    'native_rtc_inspector_port_denied': 'Windows 拒绝绑定 Claude 需要的本地 TCP 6665 端口，请先检查系统端口保留。',
+    'native_rtc_inspector_port_occupied': '本地 TCP 6665 端口已经被占用，Claude 无法完成原生 WebRTC 验证。',
     'native_rtc_inspector_cleanup_failed': '临时调试端口未能确认关闭，已停止本次启动并保持网络限制。',
     'another_launcher_running': '另一个 Claude 一键启动正在进行，请稍候。',
     'foreign_hold': '检测到不是本启动器持有的离线锁，已保留原锁并停止。',
@@ -69,6 +77,7 @@ MESSAGES = {
     'helper_failed': '无法完成内置开发工具操作，已按失败关闭处理。',
     'helper_ready_not_confirmed': '启动组件尚未完成窗口授权握手，已停止本次配置并保持保护。',
     'helper_foreground_denied': 'Windows 未授予本次窗口操作权限，已停止配置并保持保护。',
+    'helper_foreground_changed': '配置期间 Claude 开发工具失去了焦点。请从安全入口重试，点击【继续配置】后等待准备完成。',
     'helper_continue_cancelled': '没有完成窗口继续操作，已停止本次配置并保持网络限制。',
     'console_paste_required': 'Claude 开发工具需要你亲手解除防误粘贴提示，本次没有自动绕过它。',
     'wrong_timezone': 'Claude 没有读到丹佛时区，已停止放行。',
@@ -95,6 +104,20 @@ class LaunchError(RuntimeError):
     def __init__(self, code: str):
         self.code = code if code in MESSAGES else 'unexpected_failure'
         super().__init__(self.code)
+
+
+class PackageChanged(LaunchError):
+    def __init__(self, current_package, registered_package):
+        super().__init__('package_changed')
+        self.current_version = self.version_of(current_package)
+        self.registered_version = self.version_of(registered_package)
+
+    @staticmethod
+    def version_of(package):
+        if not isinstance(package, str):
+            return None
+        match = re.match(r'^Claude_([0-9]{1,6}(?:\.[0-9]{1,6}){3})_', package)
+        return match.group(1) if match else None
 
 
 class HeldExitPolicyFailure(Exception):
@@ -313,6 +336,13 @@ def safe_error(exc):
     return exc.code if isinstance(exc, LaunchError) else 'unexpected_failure'
 
 
+def failure_details(exc):
+    details = {'code': safe_error(exc)}
+    if isinstance(exc, PackageChanged):
+        details.update(current_version=exc.current_version, registered_version=exc.registered_version)
+    return details
+
+
 def helper_ready_reply(command, identity, helper_pid, raw):
     """Exact fixed readiness only; never a child-supplied command or payload."""
     def unique(pairs):
@@ -433,6 +463,7 @@ def helper_reply(command, pid, returncode, stdout):
             'enable-js': ('javascriptDisabled', False),
             'configure': ('configured', True),
             'reload': ('reloadRequested', True),
+            'reload-main': ('reloadRequested', True),
             'hide': ('hidden', True),
             'park-monitor': ('parked', True),
             'park-monitor-bottom': ('parked', True),
@@ -546,6 +577,35 @@ class OwnedHold:
                     root=canonical(self.root), launcher=self.launcher, owner_nonce=self.nonce,
                     owner_pid=self.owner['pid'], owner_creation=self.owner['creation'],
                     owner_image=canonical(self.owner['image']), created_at=time.time())
+
+    def is_ingress_follow_hold(self):
+        """Read-only check whether hold.block belongs to ingress_follow.py.
+
+        Never removes or alters the hold; only lets apply() start services so
+        ingress_follow.py can independently verify Clash + pinned exit and
+        release its own hold before recover_existing() runs.
+        """
+        try:
+            hold_path = self.validate(self.path, boundary=self.root, allow_missing=True)
+            if hold_path is None:
+                hold_path = self.path
+            if not hold_path.exists() or hold_path.stat().st_size > 8192:
+                return False
+            owner_path = self.validate(self.root / 'ingress-follow-owner.json', boundary=self.root)
+            if owner_path is None:
+                owner_path = self.root / 'ingress-follow-owner.json'
+            if owner_path.stat().st_size > 8192:
+                return False
+            hold_value = json.loads(hold_path.read_text(encoding='utf-8'))
+            owner_value = json.loads(owner_path.read_text(encoding='utf-8'))
+            return (isinstance(hold_value, dict) and isinstance(owner_value, dict)
+                    and set(hold_value) == {'kind', 'token'}
+                    and hold_value.get('kind') == 'claude-ingress-follow-v1'
+                    and isinstance(hold_value.get('token'), str)
+                    and len(hold_value['token']) >= 32
+                    and hold_value == owner_value)
+        except Exception:
+            return False
 
     def recover_existing(self):
         self.validate(self.path, boundary=self.root, allow_missing=True)
@@ -687,14 +747,16 @@ class WindowsBackend:
 
     def preflight(self):
         obj = self.powershell("Get-AppxPackage -Name Claude | Sort-Object Version -Descending | Select-Object -First 1 PackageFullName,PackageFamilyName,InstallLocation | ConvertTo-Json -Compress")
-        if not isinstance(obj, dict) or obj.get('PackageFullName') != self.installed.get('package'):
-            raise LaunchError('package_changed')
+        current_package = obj.get('PackageFullName') if isinstance(obj, dict) else None
+        registered_package = self.installed.get('package')
+        if not isinstance(obj, dict) or current_package != registered_package:
+            raise PackageChanged(current_package, registered_package)
         package_dir = Path(obj['InstallLocation'])
         if (not same_path(package_dir.parent, self.runtime['package_parent'])
                 or package_dir.name != self.installed.get('package')
                 or obj.get('PackageFamilyName') != self.installed.get('family')
                 or self.installed.get('verified') is not True):
-            raise LaunchError('package_changed')
+            raise PackageChanged(current_package, registered_package)
         self.candidate = physical_path(package_dir / 'app/Claude.exe', boundary=package_dir)
         self.package = obj['PackageFullName']
         rows = self.guard.claude_process_snapshot()
@@ -803,8 +865,8 @@ class WindowsBackend:
         self._helper, self._helper_hash = path, digest.casefold()
         return path
 
-    def helper(self, command, identity, monitor_nonce=None, previous_nonce=None):
-        if command not in {'inspect', 'configure', 'verify', 'disable-js', 'enable-js', 'reload', 'hide', 'show', 'arm-live', 'park-monitor', 'park-monitor-bottom', 'main-inspector', 'main-inspector-close'}:
+    def helper(self, command, identity, monitor_nonce=None, previous_nonce=None, *, explicit_foreground=False):
+        if command not in {'inspect', 'configure', 'verify', 'disable-js', 'enable-js', 'reload', 'reload-main', 'hide', 'show', 'arm-live', 'park-monitor', 'park-monitor-bottom', 'main-inspector', 'main-inspector-close'}:
             raise LaunchError('helper_failed')
         extra = []
         if command == 'arm-live':
@@ -817,7 +879,9 @@ class WindowsBackend:
                 extra.append(previous_nonce)
         elif monitor_nonce is not None:
             raise LaunchError('helper_failed')
-        if command != 'arm-live' and previous_nonce is not None:
+        if previous_nonce is not None and command != 'arm-live':
+            raise LaunchError('helper_failed')
+        if explicit_foreground and command not in HELPER_EXPLICIT_FOREGROUND_COMMANDS:
             raise LaunchError('helper_failed')
         if self.alive(identity) is not True:
             raise LaunchError('helper_failed')
@@ -829,53 +893,50 @@ class WindowsBackend:
             argv=[str(path),command,str(identity['pid']),identity['creation']]+extra
             if handshake:
                 argv.append(HELPER_FOREGROUND_FLAG)
-            process = subprocess.Popen(argv,
-                                       stdin=subprocess.PIPE if handshake else subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                       stderr=subprocess.PIPE, text=True, encoding='utf-8' if handshake else 'utf-8-sig',
-                                       errors='strict', creationflags=CREATE_NO_WINDOW)
-            if handshake:
-                grant_record={'command':command,'helper_pid':process.pid,'ready_confirmed':False,
-                              'grant_attempted':False,'grant_succeeded':None,
-                              'foreground_owner_matches_parent':None,'win32_error':None}
-                self.helper_foreground_grants=getattr(self,'helper_foreground_grants',[])+[grant_record]
-                self.helper_foreground_grants=self.helper_foreground_grants[-16:]
-                already_foreground=wait_helper_ready(process,command,identity)
-                if process.poll() is not None:
-                    raise LaunchError('helper_ready_not_confirmed')
-                grant_record['ready_confirmed']=True
-                grant_record['exact_target_already_foreground']=already_foreground
-                grant_record['grant_attempted']=True
-                granted=self.authorize_helper_foreground(process.pid)
-                grant_record['grant_succeeded']=granted is True
-                detail=getattr(self,'_last_foreground_grant',{})
-                if type(detail.get('foreground_owner_matches_parent')) is bool:
-                    grant_record['foreground_owner_matches_parent']=detail['foreground_owner_matches_parent']
-                if type(detail.get('win32_error')) is int and 0<=detail['win32_error']<=0xffffffff:
-                    grant_record['win32_error']=detail['win32_error']
-                if granted is not True and already_foreground is not True:
-                    retry=getattr(self,'foreground_retry',None)
-                    if not callable(retry):
-                        raise LaunchError('helper_foreground_denied')
-                    # No GO was sent. Reap the denied helper before asking for
-                    # one explicit GUI click. The transaction and hold remain
-                    # active; no additional Claude process is launched.
-                    denied=process
-                    process=None
-                    self._close_waiting_helper(denied)
-                    self._pending_foreground_command=command
-                    try:
-                        process=retry(lambda: self._fresh_gui_foreground_helper(command,identity,extra))
-                    finally:
-                        self._pending_foreground_command=None
-                    stdout,_=process.communicate(timeout=35)
-                else:
-                    token=HELPER_FOREGROUND_GO if granted is True else HELPER_FOREGROUND_ALREADY
-                    grant_record['authorization_mode']='os-grant' if granted is True else 'existing-target-foreground'
-                    stdout,_=process.communicate(input=token,timeout=35)
+            if explicit_foreground:
+                process = self._request_helper_foreground(command, identity, extra)
+                stdout, _ = process.communicate(timeout=35)
             else:
-                # Read-only/no-activation commands keep the old interface and
-                # do not require foreground privilege for background polling.
-                stdout,_=process.communicate(timeout=35)
+                process = subprocess.Popen(argv,
+                                           stdin=subprocess.PIPE if handshake else subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                           stderr=subprocess.PIPE, text=True, encoding='utf-8' if handshake else 'utf-8-sig',
+                                           errors='strict', creationflags=CREATE_NO_WINDOW)
+                if handshake:
+                    grant_record={'command':command,'helper_pid':process.pid,'ready_confirmed':False,
+                                  'grant_attempted':False,'grant_succeeded':None,
+                                  'foreground_owner_matches_parent':None,'win32_error':None}
+                    self.helper_foreground_grants=getattr(self,'helper_foreground_grants',[])+[grant_record]
+                    self.helper_foreground_grants=self.helper_foreground_grants[-16:]
+                    already_foreground=wait_helper_ready(process,command,identity)
+                    if process.poll() is not None:
+                        raise LaunchError('helper_ready_not_confirmed')
+                    grant_record['ready_confirmed']=True
+                    grant_record['exact_target_already_foreground']=already_foreground
+                    grant_record['grant_attempted']=True
+                    granted=self.authorize_helper_foreground(process.pid)
+                    grant_record['grant_succeeded']=granted is True
+                    detail=getattr(self,'_last_foreground_grant',{})
+                    if type(detail.get('foreground_owner_matches_parent')) is bool:
+                        grant_record['foreground_owner_matches_parent']=detail['foreground_owner_matches_parent']
+                    if type(detail.get('win32_error')) is int and 0<=detail['win32_error']<=0xffffffff:
+                        grant_record['win32_error']=detail['win32_error']
+                    if granted is not True and already_foreground is not True:
+                        # No GO was sent. Reap the denied helper before asking for
+                        # one explicit GUI click. The transaction and hold remain
+                        # active; no additional Claude process is launched.
+                        denied=process
+                        process=None
+                        self._close_waiting_helper(denied)
+                        process = self._request_helper_foreground(command, identity, extra)
+                        stdout,_=process.communicate(timeout=35)
+                    else:
+                        token=HELPER_FOREGROUND_GO if granted is True else HELPER_FOREGROUND_ALREADY
+                        grant_record['authorization_mode']='os-grant' if granted is True else 'existing-target-foreground'
+                        stdout,_=process.communicate(input=token,timeout=35)
+                else:
+                    # Read-only/no-activation commands keep the old interface and
+                    # do not require foreground privilege for background polling.
+                    stdout,_=process.communicate(timeout=35)
             # Only diagnostics generated by the hash-bound local component,
             # never raw Console output or surrounding application messages.
             try:
@@ -888,6 +949,27 @@ class WindowsBackend:
                         and re.fullmatch(r'[A-Za-z0-9:_ .-]{1,96}', error)):
                     failure = dict(command=command, error=error)
                     details = ci_get(acknowledgement, 'data')
+                    if error=='UserChangedForeground' and isinstance(details,dict):
+                        kind=('none','claude','other')
+                        required={'target','initialForeground','lastForeground','settleBudgetMs'}
+                        if (required <= set(details)
+                                and details['target'] in ('devtools','main')
+                                and details['initialForeground'] in kind and details['lastForeground'] in kind
+                                and type(details['settleBudgetMs']) is int
+                                and details['settleBudgetMs'] in (0,1200,1800)):
+                            diagnostic = {key: details[key] for key in required}
+                            if command == 'configure':
+                                step = details.get('configureStep')
+                                category = details.get('foregroundCategory')
+                                if step in ('locate_sensors_panel','open_sensors_command_menu',
+                                            'write_sensors_command','confirm_sensors_command',
+                                            'select_custom_location','write_latitude',
+                                            'write_longitude','write_timezone','write_language','select_console'):
+                                    diagnostic['configureStep'] = step
+                                if category in ('none','claude','python','codex','shell',
+                                                'application_frame','browser','terminal','other'):
+                                    diagnostic['foregroundCategory'] = category
+                            failure['foreground_diagnostic']=diagnostic
                     if error=='CannotActivateExpectedWindow':
                         activation=activation_failure_metadata(details)
                         if activation is not None:
@@ -906,6 +988,9 @@ class WindowsBackend:
                             failure['live_editor_diagnostic'] = safe
                     self.helper_failures.append(failure)
                     self.helper_failures = self.helper_failures[-8:]
+                    if (command in HELPER_EXPLICIT_FOREGROUND_COMMANDS
+                            and error == 'UserChangedForeground' and process.returncode == 2):
+                        raise LaunchError('helper_foreground_changed')
             except (ValueError, TypeError):
                 pass
             return helper_reply(command, identity['pid'], process.returncode, stdout)
@@ -921,6 +1006,16 @@ class WindowsBackend:
                     process.communicate(timeout=3)
                 except Exception:
                     pass
+
+    def _request_helper_foreground(self, command, identity, extra):
+        retry = getattr(self, 'foreground_retry', None)
+        if not callable(retry):
+            raise LaunchError('helper_foreground_denied')
+        self._pending_foreground_command = command
+        try:
+            return retry(lambda: self._fresh_gui_foreground_helper(command, identity, extra))
+        finally:
+            self._pending_foreground_command = None
 
     @staticmethod
     def _close_waiting_helper(process):
@@ -1005,12 +1100,78 @@ class WindowsBackend:
                                      'win32_error':C.get_last_error()}
         return granted
 
-    def service_snapshot(self):
-        script = """$taskTcp=@(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object LocalPort -in 17894,17895,53 | Select-Object LocalAddress,LocalPort,OwningProcess); $taskUdp=@(Get-NetUDPEndpoint -ErrorAction SilentlyContinue | Where-Object LocalPort -eq 53 | Select-Object LocalAddress,LocalPort,OwningProcess); $taskPids=@(@($taskTcp.OwningProcess)+@($taskUdp.OwningProcess) | Sort-Object -Unique); $taskProc=@(foreach($taskPid in $taskPids){ Get-CimInstance Win32_Process -Filter ('ProcessId='+[int]$taskPid) | Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine }); $taskParentPids=@($taskProc.ParentProcessId | Where-Object {$_ -notin $taskPids} | Sort-Object -Unique); $taskParents=@(foreach($taskPid in $taskParentPids){ Get-CimInstance Win32_Process -Filter ('ProcessId='+[int]$taskPid) | Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine }); [pscustomobject]@{tcp=$taskTcp;udp=$taskUdp;processes=@($taskProc)+@($taskParents)} | ConvertTo-Json -Depth 4 -Compress"""
-        result = self.powershell(script)
-        if not isinstance(result, dict):
+    @staticmethod
+    def listener_rows(api, family, table_class, layout, ports):
+        api.argtypes = [W.LPVOID, C.POINTER(W.DWORD), W.BOOL,
+                        W.ULONG, W.ULONG, W.ULONG]
+        api.restype = W.DWORD
+        size = W.DWORD()
+        buffer = None
+        for _ in range(3):
+            result = api(buffer, C.byref(size), False, family, table_class, 0)
+            if result == 0 and buffer is not None:
+                break
+            if result != 122 or not 4 <= size.value <= 16 * 1024 * 1024:
+                raise LaunchError('services_not_ready')
+            buffer = C.create_string_buffer(size.value)
+        else:
             raise LaunchError('services_not_ready')
-        return result
+
+        count = struct.unpack_from('<I', buffer)[0]
+        end = 4 + count * struct.calcsize(layout)
+        if end > min(size.value, C.sizeof(buffer)):
+            raise LaunchError('services_not_ready')
+        rows = []
+        for address, raw_port, pid in struct.iter_unpack(layout, buffer[4:end]):
+            port = socket.ntohs(raw_port & 0xffff)
+            if port in ports:
+                rows.append(dict(LocalAddress=socket.inet_ntop(family, address),
+                                 LocalPort=port, OwningProcess=pid))
+        return rows
+
+    def tcp_listener_rows(self, api, ports):
+        # Query both address families so a wildcard IPv6 listener is visible.
+        tcp_owner_pid_listener = 3
+        ipv4 = self.listener_rows(api, socket.AF_INET, tcp_owner_pid_listener,
+                                  '<4x4sI8xI', ports)
+        ipv6 = self.listener_rows(api, socket.AF_INET6, tcp_owner_pid_listener,
+                                  '<16s4xI28xI', ports)
+        return ipv4 + ipv6
+
+    def service_snapshot(self):
+        iphlp = C.WinDLL('iphlpapi', use_last_error=True)
+        tcp = self.tcp_listener_rows(iphlp.GetExtendedTcpTable,
+                                     (EXPECTED_GATE[1], EXPECTED_CORE[1], 53))
+        udp_owner_pid = 1
+        udp = self.listener_rows(iphlp.GetExtendedUdpTable, socket.AF_INET,
+                                 udp_owner_pid, '<4sII', (53,))
+        udp += self.listener_rows(iphlp.GetExtendedUdpTable, socket.AF_INET6,
+                                  udp_owner_pid, '<16s4xII', (53,))
+        pids = sorted({row['OwningProcess'] for row in tcp + udp})
+        if not pids:
+            return dict(tcp=tcp, udp=udp, processes=[])
+        query = ' OR '.join(f'ProcessId = {pid:d}' for pid in pids)
+        script = """
+            $taskRows = @(Get-CimInstance Win32_Process -Filter 'OWNER_FILTER' |
+                Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine)
+            $taskParents = @($taskRows.ParentProcessId |
+                Where-Object { $_ -gt 0 -and $_ -notin $taskRows.ProcessId } |
+                Sort-Object -Unique)
+            if ($taskParents.Count) {
+                $taskParentFilter = ($taskParents |
+                    ForEach-Object { 'ProcessId = ' + [int]$_ }) -join ' OR '
+                $taskRows += @(Get-CimInstance Win32_Process -Filter $taskParentFilter |
+                    Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine)
+            }
+            [pscustomobject]@{processes=$taskRows} | ConvertTo-Json -Depth 4 -Compress
+        """.replace('OWNER_FILTER', query)
+        try:
+            result = self.powershell(script)
+        except subprocess.TimeoutExpired:
+            raise LaunchError('services_not_ready') from None
+        if not isinstance(result, dict) or not isinstance(result.get('processes'), list):
+            raise LaunchError('services_not_ready')
+        return dict(tcp=tcp, udp=udp, processes=result['processes'])
 
     def expected_script(self, process, script, *, worker=None):
         if not isinstance(process, dict) or not same_path(process.get('ExecutablePath', ''), self.pythonw):
@@ -1037,7 +1198,7 @@ class WindowsBackend:
                     and int(argv[4]) == process.get('ParentProcessId'))
         return True
 
-    def check_services(self, snapshot):
+    def check_services(self, snapshot, *, allow_dns_bootstrap=False):
         tcp, udp = snapshot.get('tcp', []), snapshot.get('udp', [])
         processes = {p['ProcessId']: p for p in snapshot.get('processes', [])}
         if not isinstance(tcp, list) or not isinstance(udp, list):
@@ -1053,11 +1214,15 @@ class WindowsBackend:
             roles[role] = processes.get(listeners[0]['OwningProcess'])
             if roles[role] is None:
                 raise LaunchError('service_identity_mismatch')
-        listeners = [p for p in udp if p.get('LocalPort') == 53]
+        dns_listeners = [p for p in udp if p.get('LocalPort') == 53]
+        listeners = [p for p in dns_listeners if p.get('LocalAddress') == '127.0.0.1']
+        wildcard_dns = [p for p in dns_listeners if p.get('LocalAddress') != '127.0.0.1']
         if listeners:
             if len(listeners) != 1 or listeners[0].get('LocalAddress') != '127.0.0.1':
                 raise LaunchError('service_identity_mismatch')
             roles['dns_udp'] = processes.get(listeners[0]['OwningProcess'])
+            if roles['dns_udp'] is None:
+                raise LaunchError('service_identity_mismatch')
         else:
             roles['dns_udp'] = None
         gate, core = roles['gate'], roles['core']
@@ -1076,7 +1241,55 @@ class WindowsBackend:
                     raise LaunchError('service_identity_mismatch')
         if roles['dns_tcp'] and roles['dns_udp'] and roles['dns_tcp']['ProcessId'] != roles['dns_udp']['ProcessId']:
             raise LaunchError('service_identity_mismatch')
+        if wildcard_dns:
+            worker = roles['dns_udp']
+            if (allow_dns_bootstrap and not listeners and roles['dns_tcp'] is None
+                    and len(wildcard_dns) == 1 and wildcard_dns[0].get('LocalAddress') == '0.0.0.0'
+                    and self.is_sharedaccess_dns_owner(wildcard_dns[0].get('OwningProcess'))):
+                # Allow ensure_services to start our private exclusive loopback DNS
+                # supervisor. Never count Windows ICS as our local resolver.
+                return roles
+            if (worker is None or any(p.get('LocalAddress') != '0.0.0.0'
+                    or p.get('OwningProcess') == worker['ProcessId'] for p in wildcard_dns)):
+                raise LaunchError('service_identity_mismatch')
+            self.require_exclusive_dns_worker(worker)
         return roles
+
+    def is_sharedaccess_dns_owner(self, pid):
+        if type(pid) is not int or pid <= 0:
+            return False
+        report = self.powershell(
+            f'$rows=@(Get-CimInstance Win32_Service -Filter "ProcessId = {pid:d}" '
+            '| Select-Object -ExpandProperty Name); '
+            '[pscustomobject]@{services=$rows} | ConvertTo-Json -Compress')
+        return isinstance(report, dict) and report.get('services') == ['SharedAccess']
+
+    def require_exclusive_dns_worker(self, worker):
+        # A Windows wildcard bind can coexist with an earlier exclusive
+        # specific-address bind. Verify our live worker and exact source before
+        # treating that wildcard as a separate interface, never as our resolver.
+        try:
+            source = physical_path(self.root / 'dns/scoped_dns_stub.py', boundary=self.root)
+            identity = self.identity(worker['ProcessId'])
+            if (not identity or not same_path(identity['image'], self.pythonw)
+                    or hashlib.sha256(source.read_bytes()).hexdigest() != EXCLUSIVE_DNS_STUB_SHA256):
+                raise ValueError('exclusive_source_or_process_unverified')
+            born_ns = (int(identity['creation'], 16) - 116444736000000000) * 100
+            if source.stat().st_mtime_ns > born_ns:
+                raise ValueError('dns_source_changed_after_start')
+            state = small_json(self.root / 'dns/process.json', boundary=self.root)
+            args = self.guard.windows_command_line_args(worker['CommandLine'])
+            if (state.get('schema_version') != 1 or state.get('role') != 'worker'
+                    or state.get('pid') != worker['ProcessId'] or state.get('ready') is not True
+                    or state.get('supervisor_pid') != worker['ParentProcessId']
+                    or state.get('generation') != args[-3] or state.get('port') != 53
+                    or not same_path(state.get('script', ''), source)
+                    or not same_path(state.get('launcher', ''), self.root / 'dns_service.py')
+                    or not same_path(state.get('pythonw', ''), self.pythonw)
+                    or not self.alive(identity)):
+                raise ValueError('exclusive_worker_binding_unverified')
+        except Exception:
+            raise LaunchError('service_identity_mismatch') from None
 
     def ensure_ingress_follower(self):
         source = physical_path(self.root / 'ingress_follow.py', boundary=self.root)
@@ -1093,7 +1306,7 @@ class WindowsBackend:
     def ensure_services(self):
         deadline, guard_started, dns_started = self.now() + 25, False, False
         while self.now() < deadline:
-            roles = self.check_services(self.service_snapshot())
+            roles = self.check_services(self.service_snapshot(), allow_dns_bootstrap=True)
             if all(roles.values()):
                 self.ensure_ingress_follower()
                 return {k: v['ProcessId'] for k, v in roles.items()}
@@ -1102,12 +1315,27 @@ class WindowsBackend:
                 guard_started = True
             if roles['dns_tcp'] is None and roles['dns_udp'] is None and not dns_started:
                 physical_path(self.root / 'dns_service.py', boundary=self.root)
+                source = physical_path(self.root / 'dns/scoped_dns_stub.py', boundary=self.root)
+                if hashlib.sha256(source.read_bytes()).hexdigest() != EXCLUSIVE_DNS_STUB_SHA256:
+                    raise LaunchError('service_identity_mismatch')
                 subprocess.Popen([str(self.pythonw), '-I', str(self.root / 'dns_service.py')],
                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW)
                 dns_started = True
             self.sleep(.25)
         raise LaunchError('services_not_ready')
+
+    def verify_host_timezone(self):
+        if str(self.root) not in sys.path:
+            sys.path.insert(0, str(self.root))
+        from browser_system_timezone import WindowsTimezoneReader, _eastern
+        try:
+            if not _eastern(WindowsTimezoneReader().read_timezone()):
+                raise LaunchError('wrong_timezone')
+        except LaunchError:
+            raise
+        except Exception:
+            raise LaunchError('wrong_timezone') from None
 
     def fresh_exit(self):
         try:
@@ -1155,28 +1383,27 @@ class WindowsBackend:
     def launch(self):
         self._created_main = None
         self._created_process = None
-        previous = os.environ.get('CLAUDE_DEV_TOOLS')
         original_popen = self.guard.subprocess.Popen
 
         def record_created_process(command, *args, **kwargs):
             is_claude = (isinstance(command, (list, tuple)) and command
                          and same_path(command[0], self.candidate))
             if is_claude:
-                # Chromium 152 otherwise treats a fully occluded DevTools
-                # frontend as hidden. Do not pass this main-process switch to
-                # explicit child invocations; preserve the caller's argv.
+                # Keep Chromium from freezing occluded/minimized renderer
+                # checks. Do not pass this main-process switch to explicit
+                # child invocations; preserve the caller's argv.
                 head=list(command[1:])
                 if '--' in head:
                     head=head[:head.index('--')]
                 if not any(isinstance(arg,str) and arg.partition('=')[0].casefold()=='--type' for arg in head):
                     command=monitor_launch_arguments(command)
                 # Supply defaults only to this exact Claude invocation and the
-                # children that inherit its environment. This is not a Windows
-                # native timezone override or proof that every helper honors TZ.
-                # Copy even an explicit env so neither the caller nor this
-                # launcher's process-wide environment is mutated.
+                # children that inherit its environment. Do not auto-open
+                # undocked DevTools windows; monitoring uses the pinned main
+                # process runtime proof alongside OS timezone & argv checks.
                 launch_env = kwargs.get('env')
                 launch_env = dict(os.environ if launch_env is None else launch_env)
+                launch_env.pop('CLAUDE_DEV_TOOLS', None)
                 launch_env.update(TZ='America/Denver', LANG='en_US.UTF-8',
                                   LC_ALL='en_US.UTF-8')
                 kwargs['env'] = launch_env
@@ -1188,16 +1415,11 @@ class WindowsBackend:
                 self._created_main = self.created_process_identity(process)
             return process
 
-        os.environ['CLAUDE_DEV_TOOLS'] = 'undocked'
         self.guard.subprocess.Popen = record_created_process
         try:
             self.guard.launch()
         finally:
             self.guard.subprocess.Popen = original_popen
-            if previous is None:
-                os.environ.pop('CLAUDE_DEV_TOOLS', None)
-            else:
-                os.environ['CLAUDE_DEV_TOOLS'] = previous
 
     def created_process_identity(self, process):
         """Read creation identity from our Popen handle, not a reusable PID."""
@@ -1306,38 +1528,54 @@ class WindowsBackend:
             self.sleep(.25)
         raise LaunchError('new_main_not_found')
 
-    def wait_real_metadata(self, identity):
-        deadline = self.now() + 30
-        while self.now() < deadline:
+    def wait_main_window(self, identity, hold, timeout=8.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.require_startup_hold(hold)
             try:
                 inspected = self.helper('inspect', identity)
                 windows = ci_get(inspected, 'windows', [])
-                ready = (isinstance(windows, list) and any(
-                    ci_get(window, 'kind') == 'devtools-claude' for window in windows))
-                if not ready:
-                    self.sleep(.4)
-                    continue
-                # A reload can have changed the window title before its new
-                # main-world Console context is ready. Do not paste a nonce
-                # expression into the outgoing context during that handover.
-                if self.now() + .3 >= deadline:
-                    break
-                self.sleep(.3)
-                data = self.helper('verify', identity)
-            except LaunchError as exc:
-                if exc.code != 'helper_failed':
-                    raise
-                self.sleep(.4)
-                continue
-            origin = ci_get(data, 'origin')
-            if isinstance(ci_get(data, 'metadata'), dict):
-                origin = ci_get(ci_get(data, 'metadata'), 'origin')
-            if origin == EXPECTED_ORIGIN:
-                return metadata(data, real_origin=True, now=self.now())
-            # Never tolerate an unexpected third-party origin during admission.
-            if origin not in {'null', 'chrome-error://chromewebdata', 'chrome-error://chromewebdata/', 'about:blank'}:
-                raise LaunchError('wrong_origin')
-            self.sleep(.4)
+                if isinstance(windows, list) and any(
+                        ci_get(w, 'kind') == 'main' and ci_get(w, 'visible') is True for w in windows):
+                    return
+            except LaunchError:
+                pass
+            self.sleep(.2)
+
+    def reload_main(self, identity):
+        try:
+            self.helper('reload-main', identity)
+        except LaunchError:
+            last = self.helper_failures[-1] if getattr(self, 'helper_failures', None) else {}
+            if last.get('command') == 'reload-main' and last.get('error') == 'LocalShellReloadUnavailable':
+                # The offline error banner may already have cleared while
+                # https://claude.ai loads; wait_real_metadata still strictly
+                # requires real https://claude.ai proof before admission.
+                return
+            try:
+                self.verify_native_environment(identity, real_origin=True)
+                return
+            except LaunchError:
+                raise
+
+    def wait_real_metadata(self, identity):
+        deadline = self.now() + 30
+        reloaded_once = False
+        started = self.now()
+        while self.now() < deadline:
+            try:
+                env = self.verify_native_environment(identity, real_origin=True)
+            except LaunchError:
+                env = None
+            if env is not None:
+                return metadata(env, real_origin=True, now=self.now())
+            if not reloaded_once and self.now() - started >= 8.0:
+                reloaded_once = True
+                try:
+                    self.helper('reload-main', identity)
+                except LaunchError:
+                    pass
+            self.sleep(.3)
         raise LaunchError('wrong_origin')
 
     def normal_exit_exact(self, identity):
@@ -1407,6 +1645,8 @@ class WindowsBackend:
             module = importlib.util.module_from_spec(spec)
             exec(compile(source, str(source_path), 'exec'), module.__dict__)
             self._rtc_module = module
+        if module.INSPECTOR_PORT != NATIVE_INSPECTOR_PORT:
+            raise LaunchError('native_rtc_setup_failed')
         module.pins(self.root, leases)
         return module
 
@@ -1419,34 +1659,85 @@ class WindowsBackend:
         except Exception:
             raise LaunchError('native_rtc_setup_failed') from None
 
+    def verify_native_environment(self, target, *, real_origin=True):
+        try:
+            nonce = self._rtc_nonce
+            if type(nonce) is not str or not re.fullmatch('[0-9a-f]{32}', nonce):
+                raise ValueError('nonce')
+            proof = self.native_rtc_module().verify_environment(
+                self.root, target, nonce, self.lease_json_io(),
+                allow_offline_origin=not real_origin)
+            return proof['environment']
+        except Exception:
+            raise LaunchError('native_rtc_setup_failed') from None
+
     def native_inspector_listeners(self):
-        rows = self.powershell(
-            "$rows=@(Get-NetTCPConnection -State Listen -ErrorAction Stop | "
-            "Where-Object {$_.LocalPort -eq 9229} | "
-            "Select-Object LocalAddress,LocalPort,OwningProcess); "
-            "ConvertTo-Json -InputObject $rows -Compress", timeout=8)
+        iphlp = C.WinDLL('iphlpapi', use_last_error=True)
+        try:
+            rows = self.tcp_listener_rows(iphlp.GetExtendedTcpTable, (NATIVE_INSPECTOR_PORT,))
+        except (LaunchError, OSError):
+            raise LaunchError('native_rtc_setup_failed') from None
         if (type(rows) is not list or len(rows) > 8
                 or any(type(row) is not dict or set(row) != {'LocalAddress','LocalPort','OwningProcess'}
                        or type(row['LocalAddress']) is not str or type(row['LocalPort']) is not int
-                       or row['LocalPort'] != 9229 or type(row['OwningProcess']) is not int
+                       or row['LocalPort'] != NATIVE_INSPECTOR_PORT or type(row['OwningProcess']) is not int
                        or row['OwningProcess'] <= 0 for row in rows)):
             raise LaunchError('native_rtc_setup_failed')
         return rows
 
-    def require_native_inspector_owner(self, target):
+    def check_cold_inspector_port(self):
+        if self.native_inspector_listeners():
+            raise LaunchError('native_rtc_inspector_port_occupied')
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                probe.bind(('127.0.0.1', NATIVE_INSPECTOR_PORT))
+        except OSError as error:
+            if getattr(error, 'winerror', None) == 10013:
+                raise LaunchError('native_rtc_inspector_port_denied') from None
+            if getattr(error, 'winerror', None) == 10048:
+                raise LaunchError('native_rtc_inspector_port_occupied') from None
+            raise LaunchError('native_rtc_setup_failed') from None
+
+    def native_inspector_owned(self, target):
         current = self.identity(target['pid'])
         if (not current or current['creation'] != target['creation']
-                or not same_path(current['image'],target['image'])):
+                or not same_path(current['image'], target['image'])):
+            self.native_rtc_detail = 'inspector_target_identity_changed'
             raise LaunchError('native_rtc_setup_failed')
         rows = self.native_inspector_listeners()
-        if (len(rows) != 1 or rows[0]['LocalAddress'] != '127.0.0.1'
-                or rows[0]['OwningProcess'] != target['pid']):
-            raise LaunchError('native_rtc_setup_failed')
         # PID reuse while the socket inventory was obtained cannot be accepted.
         after = self.identity(target['pid'])
         if (not after or after['creation'] != target['creation']
                 or not same_path(after['image'], target['image'])):
+            self.native_rtc_detail = 'inspector_target_identity_changed'
             raise LaunchError('native_rtc_setup_failed')
+        if not rows:
+            return False
+        if (len(rows) != 1 or rows[0]['LocalAddress'] != '127.0.0.1'
+                or rows[0]['OwningProcess'] != target['pid']):
+            self.native_rtc_detail = 'inspector_unexpected_listener'
+            raise LaunchError('native_rtc_setup_failed')
+        return True
+
+    def require_native_inspector_owner(self, target):
+        if not self.native_inspector_owned(target):
+            self.native_rtc_detail = 'inspector_listener_missing'
+            raise LaunchError('native_rtc_setup_failed')
+
+    def wait_native_inspector_owner(self, target, hold):
+        # The menu can acknowledge invocation before Node publishes its
+        # socket. Only an empty snapshot is retryable under our startup hold.
+        deadline = time.monotonic() + NATIVE_INSPECTOR_START_SECONDS
+        while True:
+            self.require_startup_hold(hold)
+            if self.native_inspector_owned(target):
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self.native_rtc_detail = 'inspector_listener_start_timeout'
+                raise LaunchError('native_rtc_setup_failed')
+            self.sleep(min(.05, remaining))
 
     def close_owned_native_inspector(self, target, opened):
         """Never toggle an existing/foreign debugger; always prove final absence."""
@@ -1472,23 +1763,40 @@ class WindowsBackend:
             raise LaunchError('native_rtc_inspector_cleanup_failed') from None
 
     def prepare_native_rtc(self, target, hold):
-        """Install native RTC policy while the caller owns the offline hold."""
+        """Install pinned Electron main-process RTC & metadata runtime while held."""
         if not hold.owned:
             raise LaunchError('native_rtc_setup_failed')
         opened = enable_attempted = False
+        self.native_rtc_detail = 'inspector_preflight'
         try:
+            self.wait_main_window(target, hold)
             module = self.native_rtc_module()  # Pin before enabling a debugger.
             if self.native_inspector_listeners():
+                self.native_rtc_detail = 'inspector_preexisting_listener'
                 raise LaunchError('native_rtc_setup_failed')
             # A helper may invoke the menu and fail before its acknowledgement.
             # Only after proving no pre-existing listener may cleanup close an
             # exact target-owned listener created during this attempt.
             enable_attempted = True
-            data = native_inspector_ack('main-inspector',self.helper('main-inspector',target))
-            if ci_get(data,'stateBefore') != 'off' or ci_get(data,'invoked') is not True:
+            self.native_rtc_detail = 'inspector_enable_acknowledgement'
+            try:
+                raw_ack = self.helper('main-inspector', target)
+            except LaunchError as error:
+                if (error.code != 'helper_foreground_changed'
+                        or not callable(getattr(self, 'foreground_retry', None))
+                        or self.native_inspector_listeners()):
+                    raise
+                self.require_startup_hold(hold)
+                raw_ack = self.helper('main-inspector', target, explicit_foreground=True)
+                self.require_startup_hold(hold)
+            data = native_inspector_ack('main-inspector', raw_ack)
+            if ci_get(data, 'stateBefore') != 'off' or ci_get(data, 'invoked') is not True:
+                self.native_rtc_detail = 'inspector_menu_not_newly_enabled'
                 raise LaunchError('native_rtc_setup_failed')
             opened = True
-            self.require_native_inspector_owner(target)
+            self.native_rtc_detail = 'inspector_listener_start'
+            self.wait_native_inspector_owner(target, hold)
+            self.native_rtc_detail = 'inspector_install_native_policy'
             module.install(self.root,target,self._rtc_nonce,self.lease_json_io(),
                            self.require_native_inspector_owner,
                            lambda: self.close_owned_native_inspector(target,opened))
@@ -1499,12 +1807,27 @@ class WindowsBackend:
         finally:
             # Covers helper/owner failures before core.install starts as well.
             self.close_owned_native_inspector(target,opened or enable_attempted)
+        self.native_rtc_detail = 'verify_installed_native_policy'
         self.verify_native_rtc(target)
-        # Official main debugging can change the active DevTools target. Restore
-        # and verify the original renderer's Sensors/Console setup before release.
-        self.helper('configure',target)
-        metadata(self.helper('verify',target),real_origin=False,now=self.now())
+        # Prove offline renderer metadata (America/Denver, en-US, 420/360) and
+        # host OS timezone before releasing the startup network hold.
+        self.native_rtc_detail = 'verify_offline_environment'
+        self.verify_host_timezone()
+        deadline = time.monotonic() + 4.0
+        offline_env = None
+        while time.monotonic() < deadline:
+            self.require_startup_hold(hold)
+            try:
+                offline_env = self.verify_native_environment(target, real_origin=False)
+                break
+            except LaunchError:
+                self.sleep(.1)
+        if offline_env is None:
+            raise LaunchError('native_rtc_setup_failed')
+        metadata(offline_env, real_origin=False, now=self.now())
+        self.native_rtc_detail = 'recheck_installed_native_policy'
         self.verify_native_rtc(target)
+        self.native_rtc_detail = None
 
     def require_existing_native_rtc(self, target):
         try:
@@ -1513,8 +1836,9 @@ class WindowsBackend:
             if not active or type(active.get('nonce')) is not str:
                 raise ValueError('no_verified_monitor')
             self._rtc_nonce = active['nonce']
-            self.verify_native_rtc(target)
-            return active
+            self.verify_host_timezone()
+            env = self.verify_native_environment(target, real_origin=True)
+            return metadata(env, real_origin=True, now=self.now())
         except Exception:
             raise LaunchError('native_rtc_restart_required') from None
 
@@ -1530,36 +1854,61 @@ class WindowsBackend:
             raise LaunchError('invalid_path')
         return leases, monitor
 
+    def confirm_cold_monitor(self, target, expected):
+        """Use the actual ongoing watchdog's lease with its original timestamps."""
+        _, monitor = self.environment_modules()
+        deadline = time.monotonic() + 12
+        while True:
+            active = monitor.active_monitor('native', target, root=self.root)
+            if (not active or active.get('monitor_pid') != expected['monitor_pid']
+                    or active.get('nonce') != expected['nonce']
+                    or self.native_inspector_listeners()):
+                raise LaunchError('environment_monitor_not_ready')
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            self.sleep(min(.5, remaining))
+        # The watchdog and the gateway have separate liveness checks. Recheck
+        # the actual fixed exit before declaring the cold launch ready.
+        return self.fresh_exit()
+
     def activate_environment_monitor(self, target, hold):
         # Import only the physical, private installation module. The monitor
         # does no input and cannot turn a stale status file into permission.
         leases, monitor = self.environment_modules()
-        self.verify_native_rtc(target)
+        self.verify_native_environment(target, real_origin=True)
         existing = monitor.active_monitor('native', target, root=self.root)
         if existing:
             if existing.get('nonce') != self._rtc_nonce:
                 raise LaunchError('native_rtc_restart_required')
             return existing
-        previous = None
-        locator = self.here / 'live-pin.json'
-        try:
-            saved = small_json(locator, boundary=self.root)
-            if saved.get('schema') == 1 and re.fullmatch('[0-9a-f]{32}', saved.get('nonce', '')):
-                previous = saved['nonce']
-        except Exception:
-            pass
         nonce = self._rtc_nonce
-        checked = metadata(self.helper('arm-live', target, monitor_nonce=nonce, previous_nonce=previous),
-                           real_origin=True, now=self.now())
-        if checked['nonce'] != nonce:
-            raise LaunchError('helper_failed')
-        # This is only a locator for our own fixed expression, never authority
-        # to renew a lease. It survives PID changes and prevents duplicate pins.
-        self.save_live_locator(nonce)
         try:
             return monitor.start_monitor('native', target, nonce=nonce, root=self.root)
         except Exception:
             raise LaunchError('environment_monitor_not_ready') from None
+
+    def arm_environment_live(self, target, hold, monitor, nonce, previous):
+        try:
+            reply = self.helper('arm-live', target, monitor_nonce=nonce, previous_nonce=previous)
+        except LaunchError as error:
+            if str(error) != 'helper_foreground_changed':
+                raise
+            try:
+                # The input may have committed before the helper lost focus.
+                # Reuse only a fresh live result for this exact target and nonce.
+                monitor.native_check(self.root, target, nonce)
+            except Exception:
+                if not callable(getattr(self, 'foreground_retry', None)):
+                    raise error from None
+                hold.acquire()
+                reply = self.helper('arm-live', target, monitor_nonce=nonce, previous_nonce=previous,
+                                    explicit_foreground=True)
+            else:
+                return
+        checked = metadata(reply, real_origin=True, now=self.now())
+        if checked['nonce'] != nonce:
+            raise LaunchError('helper_failed')
 
     def lease_json_io(self):
         """Load the private, physically validated writer without ambient imports."""
@@ -1619,6 +1968,22 @@ def apply(backend, progress=None):
             except Exception:
                 pass  # Presentation failure cannot weaken the transaction.
 
+    def held_helper(command):
+        if command not in HELD_FOREGROUND_RETRY_COMMANDS:
+            raise LaunchError('helper_failed')
+        try:
+            return backend.helper(command, target)
+        except LaunchError as error:
+            if (error.code != 'helper_foreground_changed'
+                    or not callable(getattr(backend, 'foreground_retry', None))):
+                raise
+            # Retry only idempotent settings and the read-only metadata probe,
+            # with one fresh user grant and the same verified startup hold.
+            backend.require_startup_hold(hold)
+            reply = backend.helper(command, target, explicit_foreground=True)
+            backend.require_startup_hold(hold)
+            return reply
+
     hold = target = None
     created = js_disabled = target_touched = released = launch_attempted = False
     set_stage('preflight')
@@ -1629,12 +1994,27 @@ def apply(backend, progress=None):
             target = backend.preflight()
             created = target is None
             state['mode'] = 'new-session' if created else 'existing-session'
+            if created:
+                verify_port = getattr(backend, 'check_cold_inspector_port', None)
+                if callable(verify_port):
+                    verify_port()
             hold = backend.hold()
-            hold.recover_existing()
-            set_stage('services')
-            state['services'] = backend.ensure_services()
+            ingress_hold_check = getattr(hold, 'is_ingress_follow_hold', None)
+            if callable(ingress_hold_check) and ingress_hold_check():
+                # Only ingress_follow.py may release its own hold after
+                # independently proving Clash + pinned residential exit.
+                set_stage('services')
+                state['services'] = backend.ensure_services()
+                hold.recover_existing()
+            else:
+                hold.recover_existing()
+                set_stage('services')
+                state['services'] = backend.ensure_services()
             set_stage('exit-preflight')
             state['exit_ip'] = backend.internal_exit_probe() if hold.owned else backend.fresh_exit()
+            verify_tz = getattr(backend, 'verify_host_timezone', None)
+            if callable(verify_tz):
+                verify_tz()
             if target is not None:
                 state['main_pid'] = target['pid']
                 # An old process without a matching native policy proof cannot
@@ -1642,42 +2022,17 @@ def apply(backend, progress=None):
                 # Require a normal cold restart; retain profiles and drafts.
                 target_touched = True
                 set_stage('existing-native-rtc-check')
-                backend.require_existing_native_rtc(target)
-                set_stage('existing-environment-check')
-                try:
-                    target_touched = True
-                    checked = metadata(backend.helper('verify', target), real_origin=True, now=backend.now())
-                except LaunchError:
-                    checked = None
-                if checked is not None:
-                    # No reload, JS toggle, shutdown, or draft changes on reuse.
-                    set_stage('continuous-environment-protection')
-                    state['environment_monitor'] = backend.activate_environment_monitor(target, hold)
-                    if hold.owned:
-                        state['exit_ip'] = backend.internal_exit_probe()
-                        hold.release()
-                        released = True
-                    backend.helper('park-monitor-bottom', target)
-                    state.update(ok=True, mode='reused-existing-session', stage='ready', environment=checked,
-                                 devtools_kept_attached=True, startup_before_controller_unverified=True,
-                                 persistent_environment_lease=True)
-                    backend.publish(state)
-                    return state
-                set_stage('reconfigure-existing')
-                hold.acquire()
-                backend.helper('configure', target)
-                checked = metadata(backend.helper('verify', target), real_origin=False, now=backend.now())
-                if checked['origin'] != EXPECTED_ORIGIN:
-                    raise LaunchError('existing_error_page')
+                checked = backend.require_existing_native_rtc(target)
                 set_stage('continuous-environment-protection')
                 state['environment_monitor'] = backend.activate_environment_monitor(target, hold)
-                state['exit_ip'] = backend.internal_exit_probe()
-                hold.release()
-                released = True
-                backend.helper('park-monitor-bottom', target)
-                state.update(ok=True, mode='reconfigured-existing-session', stage='ready', environment=checked,
-                             devtools_kept_attached=True, startup_before_controller_unverified=True,
-                             existing_session_reloaded=False, persistent_environment_lease=True)
+                if hold.owned:
+                    state['exit_ip'] = backend.internal_exit_probe()
+                    hold.release()
+                    released = True
+                state.update(ok=True, mode='reused-existing-session', stage='ready', environment=checked,
+                             devtools_kept_attached=False, devtools_window_kept_in_place=False,
+                             startup_before_controller_unverified=True,
+                             persistent_environment_lease=True)
                 backend.publish(state)
                 return state
 
@@ -1689,14 +2044,6 @@ def apply(backend, progress=None):
             target = backend.await_main(startup_hold=hold)
             target_touched = True
             state['main_pid'] = target['pid']
-            set_stage('disable-js')
-            # A helper error can be ambiguous after sending a command. Rollback
-            # attempts enable-js even if disable-js failed before its reply.
-            js_disabled = True
-            backend.helper('disable-js', target)
-            set_stage('offline-configure')
-            backend.helper('configure', target)
-            metadata(backend.helper('verify', target), real_origin=False, now=backend.now())
             set_stage('offline-native-rtc')
             backend.prepare_native_rtc(target, hold)
             state['native_webrtc_policy'] = 'disable_non_proxied_udp'
@@ -1706,28 +2053,30 @@ def apply(backend, progress=None):
             set_stage('release-for-html-only')
             hold.release()
             released = True
-            set_stage('real-page-js-disabled')
-            backend.helper('reload', target)
-            backend.wait_real_metadata(target)
-            set_stage('enable-js')
-            backend.helper('enable-js', target)
-            js_disabled = False
-            backend.helper('reload', target)
             set_stage('final-real-page-check')
+            reload_fn = getattr(backend, 'reload_main', None)
+            if callable(reload_fn):
+                reload_fn(target)
             checked = backend.wait_real_metadata(target)
             set_stage('continuous-environment-protection')
             state['environment_monitor'] = backend.activate_environment_monitor(target, hold)
             if hold.owned:
                 state['exit_ip'] = backend.internal_exit_probe()
                 hold.release()
-            backend.helper('park-monitor-bottom', target)
-            state.update(ok=True, stage='ready', environment=checked, devtools_kept_attached=True,
+            confirm_monitor = getattr(backend, 'confirm_cold_monitor', None)
+            if callable(confirm_monitor):
+                set_stage('confirm-live-monitor')
+                state['exit_ip'] = confirm_monitor(target, state['environment_monitor'])
+            state.update(ok=True, stage='ready', environment=checked,
+                         devtools_kept_attached=False, devtools_window_kept_in_place=False,
                          startup_network_held_until_initial_environment_check=True,
                          startup_before_controller_unverified=False, persistent_environment_lease=True)
             backend.publish(state)
             return state
         except Exception as exc:
-            state.update(ok=False, code=safe_error(exc), failed_stage=state['stage'], stage='failed')
+            state.update(ok=False, failed_stage=state['stage'], stage='failed', **failure_details(exc))
+            if state['failed_stage'] == 'offline-native-rtc' and getattr(backend, 'native_rtc_detail', None):
+                state['native_rtc_detail'] = backend.native_rtc_detail
             if getattr(backend,'exit_preflight_diagnostic',None):
                 state['exit_preflight_diagnostic']=dict(backend.exit_preflight_diagnostic)
             # Fail closed before restoring JS or attempting normal shutdown.
@@ -1796,13 +2145,15 @@ STAGE_TEXT = {
     'offline-start': '正在离线准备 Claude…',
     'disable-js': '正在准备安全的页面加载…',
     'offline-configure': '正在配置丹佛时区和英语…',
-    'offline-native-rtc': '正在配置原生 WebRTC 隐私保护…',
+    'offline-verify': '正在离线验证时区和语言…',
+    'offline-native-rtc': '正在启用原生隐私保护并核验丹佛时区和英语…',
     'held-exit-probe': '正在复核住宅出口…',
-    'release-for-html-only': '正在准备受保护的联网加载…',
+    'release-for-html-only': '正在放行受保护的家宽通道…',
     'real-page-js-disabled': '正在验证实际 Claude 页面…',
     'enable-js': '正在完成页面初始化…',
-    'final-real-page-check': '正在进行最后的环境检查…',
+    'final-real-page-check': '正在加载并验证 Claude 实时页面…',
     'continuous-environment-protection': '正在启用后台环境失效断网保护…',
+    'confirm-live-monitor': 'Claude 页面已打开，正在确认持续稳定保护…',
 }
 
 
@@ -1865,7 +2216,7 @@ class GuiCoordinator:
         try:
             result = apply(self.backend_factory(), progress=lambda stage: self.events.put(('stage', stage)))
         except Exception as exc:
-            result = dict(ok=False, code=safe_error(exc), stage='initialization')
+            result = dict(ok=False, stage='initialization', **failure_details(exc))
         self.events.put(('done', result))
 
     def poll(self):
@@ -1887,6 +2238,19 @@ class GuiCoordinator:
 
 def error_message(result):
     message = MESSAGES.get(result.get('code'), MESSAGES['unexpected_failure'])
+    if result.get('code') == 'package_changed':
+        current = result.get('current_version') or '未识别'
+        registered = result.get('registered_version') or '未识别'
+        headline = ('Claude 桌面版与保护登记的版本不一致，已停止启动。'
+                    if current != registered and '未识别' not in (current, registered) else
+                    'Claude 桌面版的安装信息未通过核验，已停止启动。')
+        message = (f'{headline}\n\n当前安装版本：{current}\n保护登记版本：{registered}\n\n'
+                   '请先退出 Claude，双击桌面的【刷新 Claude 新版本保护】完成签名核验与 WFP 规则刷新，再从此入口启动。')
+    if result.get('code') in {'helper_failed', 'helper_foreground_changed',
+                              'helper_continue_cancelled', 'helper_foreground_denied'}:
+        stage = STAGE_TEXT.get(result.get('failed_stage'))
+        if stage:
+            message += '\n\n中断步骤为「' + stage.removeprefix('正在').rstrip('…') + '」。'
     if result.get('offline_hold_retained'):
         message += '\n\n本次离线锁已保留，没有自动退出或清理你的已有工作。'
     if result.get('block_unknown'):
@@ -1939,16 +2303,34 @@ def _gui_apply_window(backend_factory):
         window.deiconify()
         window.lift()
         bar.stop()
-        text.set('Windows 需要一次窗口操作授权。请点击【继续配置】；网络限制和登录资料保持不变。')
+        backend = backend_holder[0] if backend_holder else None
+        command = getattr(backend, '_pending_foreground_command', None)
+        recovery_label = {
+            'disable-js': '准备页面加载', 'configure': '写入设置', 'verify': '验证设置',
+            'enable-js': '恢复页面运行', 'main-inspector': '配置原生联网保护',
+            'main-inspector-close': '关闭本地调试通道', 'arm-live': '启用后台断网保护',
+        }.get(command)
+        notice = '请点击【继续配置】授权 Windows 窗口操作。随后请停留在 Claude 窗口，直到配置完成。'
+        text.set(('当前步骤为「' + recovery_label + '」。' if recovery_label else '') + notice)
         button.pack(anchor='w',pady=(12,0))
 
     def hide_continue():
+        if button.winfo_manager() != 'pack':
+            return
         button.pack_forget()
         text.set('正在继续准备 Claude 安全环境…')
         bar.start(12)
 
     bridge=bridge_module.UserForegroundRetry(show_continue,hide_continue)
-    button.configure(command=bridge.continue_pending)  # Only a real button click.
+
+    def authorize_from_button():
+        # Finish layout changes while the launcher owns the foreground. A GUI
+        # callback must not hide the clicked control after the helper gets GO.
+        hide_continue()
+        window.update_idletasks()
+        bridge.continue_pending()
+
+    button.configure(command=authorize_from_button)
 
     def request_foreground_retry(attempt):
         backend=backend_holder[0] if backend_holder else None
@@ -2013,7 +2395,7 @@ def main(argv=None, *, backend_factory=WindowsBackend):
             backend = backend_factory()
             result = backend.diagnose() if args.diagnose else apply(backend)
     except Exception as exc:
-        result = dict(ok=False, code=safe_error(exc), stage='initialization')
+        result = dict(ok=False, stage='initialization', **failure_details(exc))
     if not args.gui or args.diagnose:
         print(json.dumps(result, ensure_ascii=False, separators=(',', ':')))
     elif not result.get('ok'):

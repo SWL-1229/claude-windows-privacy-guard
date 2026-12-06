@@ -10,15 +10,15 @@
 
 | 目录或文件 | 用途 |
 | --- | --- |
-| `source/native-launcher/` | 桌面安全入口、临时官方 Inspector 引导、WebRTC 策略与 DevTools 元数据检测 |
+| `source/native-launcher/` | 桌面安全入口、临时官方 Inspector（`127.0.0.1:6665`）引导、原生 WebRTC 与进程内只读渲染页元数据核验（日常运行不再常驻 DevTools） |
 | `source/privacy-qa/` | 状态发布、启动核验和保留的旧调试控制器；当前手动网页入口不附着此调试控制器 |
-| `source/claude_browser_launch.py`、`manual_browser_*.py` | 当前手动 Edge 入口；独立 profile 与真实偏好，不复制普通登录 |
-| `source/claude_brave_launch.py`、`brave_browser_*.py` | 独立 Brave 原生隐私入口、进程策略与浏览器文件绑定 |
+| `source/claude_browser_launch.py`、`manual_browser_*.py` | 当前手动 Edge 入口；独立 profile、真实偏好与心跳瞬时锁容错，不复制普通登录 |
+| `source/claude_brave_launch.py`、`brave_browser_*.py` | 独立 Brave 原生隐私入口、进程策略、浏览器文件绑定与心跳瞬时锁容错 |
 | `source/guard.py` | 不解密 TLS 的本地 CONNECT 网关、实际出口探测、许可撤销和失败关闭 |
-| `source/environment_lease.py`、`environment_watchdog.py` | 以 PID、创建时间、nonce 和实际状态绑定检测，拒绝旧状态续期 |
+| `source/environment_lease.py`、`environment_watchdog.py` | 以 PID、创建时间、nonce、实时页面元数据、Win32 时区与命令行参数绑定检测，拒绝旧状态续期 |
 | `source/ingress_follow.py` | 从本地 Clash Verge 的真实手动选择中取得入口，保留住宅 SOCKS5 出口；不导入作者订阅 |
 | `source/dns/`、`dns_service.py` | 作用域 DNS 转发与监督源码，需另外安装并验证 NRPT 规则 |
-| `source/wfp/` | 原生 Windows WFP helper；只有显式 `install` / `remove` 才修改其规则 |
+| `source/wfp/` | 原生 Windows WFP helper（`ClaudeWfpGuard.cs`）及可移植版本刷新工具（`refresh_claude_package.py`，含 Claude MSIX 与 Brave 签名核验、原子刷新与检测面板同步） |
 | `build.py` | 在全新目录编译自己的辅助 EXE、生成完整性清单，不执行或安装工具 |
 | `configure.py`、`examples/` | 用自己的运行时路径、IP 与私密核心配置准备新目录；保留离线锁，不启动网络 |
 
@@ -29,9 +29,9 @@
 - Windows x64，Python 3.10+（桌面 GUI 需要 Tkinter 与 `pythonw.exe`）、Node.js 22+、Windows 自带 .NET Framework 4.x C# 编译器和 UIAutomation 组件。
 - 自行安装官方 Claude MSIX、Microsoft Edge、Clash Verge Rev 和 Mihomo 核心；不捆绑这些第三方产品，遵守各自许可。源码中的入口跟随器依赖 Clash Verge 配置与命名管道布局，其他代理客户端尚未适配。
 - `configure.py` 和入口跟随器使用 PyYAML：`python -m pip install -r backend/requirements.txt`。其他主要 Python 部件使用标准库。
-- 本快照采用固定本地拓扑：普通网关 `17893`、受保护网关 `17894`、专用核心 `17895`、核心控制 `17896`、DNS loopback `53`，临时主进程 Inspector `9229`。它们是程序协议约定，不是作者住宅信息。发生端口占用应停止，不能只改一处端口继续使用。
-- **此快照的手动网页版继承 Windows 丹佛时区（Mountain Standard Time / America/Denver）**并校验，使用英语启动参数；不是在任意系统时区上都能单独覆盖。桌面方案同样需要按实际组件区分原生时区与页面时区。准备工具不会改变整机时区或语言。Windows 时区不符时保持拒绝，另行决定是否授权更改。冬季 UTC−7、夏季 UTC−6，不能永久写死一个 UTC 偏移。
-- DevTools/菜单行为随 Claude 更新变化，可能要求用户点【继续配置】并保持相关窗口可见。没有移除窗口输入保护、自粘贴保护或 UAC。不能承诺关闭 DevTools、最小化、锁屏、睡眠唤醒后均可无人值守。
+- 本快照采用固定本地拓扑：普通网关 `17893`、受保护网关 `17894`、专用核心 `17895`、核心控制 `17896`、DNS loopback `53`，临时主进程 Inspector `6665`（安装原生策略后立即关闭）。它们是程序协议约定，不是作者住宅信息。发生端口占用应停止，不能只改一处端口继续使用。
+- **此快照的手动网页版与桌面版均继承并核验 Windows 丹佛时区（Mountain Standard Time / America/Denver）**，使用英语启动参数；准备工具不会改变整机时区或语言。Windows 时区不符时保持拒绝，另行决定是否授权更改。冬季 UTC−7、夏季 UTC−6，不能永久写死一个 UTC 偏移。
+- 冷启动的临时主进程菜单操作可能随 Claude 更新变化，必要时要求用户点【继续配置】授权前台操作；没有移除窗口输入保护或 UAC。进入日常运行后不再常驻 DevTools 窗口，支持最小化持续监控，但仍以目标机器的实际部署验收为准。
 
 ## 第一步：构建，不动当前安装
 

@@ -1,6 +1,7 @@
 """Background, process-bound environment validation for the two safe launchers.
 
-Native polling only reads the launcher's own Live Expression in background DevTools.
+Native polling verifies the pinned Electron main-process policy & live page
+metadata proof alongside fresh Win32 OS timezone and exact process arguments.
 Browser polling reads either a completed runtime check or the controller's
 explicit, short navigation configuration-continuity proof. A heartbeat alone is
 never a proof. No window activation, input or credentials.
@@ -146,21 +147,79 @@ def helper_path(root):
     return exe
 
 
+REQUIRED_CLAUDE_SWITCHES = {
+    '--proxy-server': 'http://127.0.0.1:17894',
+    '--proxy-bypass-list': '<-loopback>',
+    '--disable-quic': None,
+    '--disable-background-timer-throttling': None,
+    '--disable-backgrounding-occluded-windows': None,
+    '--webrtc-ip-handling-policy': 'disable_non_proxied_udp',
+    '--lang': 'en-US',
+    '--accept-lang': 'en-US,en',
+}
+FORBIDDEN_CLAUDE_SWITCHES = frozenset((
+    '--no-proxy-server', '--proxy-pac-url', '--proxy-auto-detect', '--enable-quic',
+    '--inspect', '--inspect-brk', '--inspect-port',
+    '--remote-debugging-port', '--remote-debugging-pipe',
+))
+
+
+def require_native_claude_arguments(target, *, identify=None, same_identity=None, reader=None):
+    """Verify the live Claude main process still carries exact launch switches."""
+    from browser_system_timezone import WindowsProcessArgumentsReader
+    identify = leases.identity if identify is None else identify
+    same_identity = leases.same_identity if same_identity is None else same_identity
+    if not same_identity(target, identify(target['pid'])):
+        raise leases.LeaseError('native_claude_identity_invalid')
+    api = WindowsProcessArgumentsReader() if reader is None else reader
+    try:
+        actual = api.read_arguments(target['pid'])
+    except Exception:
+        raise leases.LeaseError('native_claude_arguments_unavailable') from None
+    if (type(actual) is not list or not actual
+            or os.path.normcase(os.path.normpath(actual[0])) != os.path.normcase(os.path.normpath(target['image']))):
+        raise leases.LeaseError('native_claude_arguments_invalid')
+    argv = list(actual[1:])
+    if '--' in argv:
+        argv = argv[:argv.index('--')]
+    found = {key: [] for key in REQUIRED_CLAUDE_SWITCHES}
+    for index, arg in enumerate(argv):
+        raw_key, sep, value = arg.partition('=')
+        key = raw_key.lower()
+        if key == '--type' or key in FORBIDDEN_CLAUDE_SWITCHES:
+            raise leases.LeaseError('native_claude_arguments_invalid')
+        if key in found:
+            if raw_key != key:
+                raise leases.LeaseError('native_claude_arguments_invalid')
+            if REQUIRED_CLAUDE_SWITCHES[key] is None:
+                found[key].append(value if sep else None)
+            else:
+                found[key].append(value if sep else (argv[index + 1] if index + 1 < len(argv) else None))
+    if any(found[key] != [expected] for key, expected in REQUIRED_CLAUDE_SWITCHES.items()):
+        raise leases.LeaseError('native_claude_arguments_invalid')
+    if not same_identity(target, identify(target['pid'])):
+        raise leases.LeaseError('native_claude_identity_invalid')
+    return True
+
+
 def native_check(root, target, nonce):
-    exe = helper_path(root)
-    result = subprocess.run([str(exe), 'poll-live', str(target['pid']), target['creation'], nonce],
-                            capture_output=True, text=True, encoding='utf-8-sig',
-                            timeout=8, creationflags=CREATE_NO_WINDOW)
-    if len(result.stdout) > 32768 or result.returncode:
+    helper_path(root)
+    monitor_self = leases.identity(os.getpid())
+    if not monitor_self:
         raise leases.LeaseError('native_environment_unavailable')
-    value = json.loads(result.stdout)
-    if (value.get('ok') is not True or value.get('command') != 'poll-live'
-            or value.get('pid') != target['pid'] or not good_metadata(value.get('data'), nonce)):
-        raise leases.LeaseError('native_environment_not_verified')
-    # Neither observation may renew the other's timestamp. A frozen native
-    # policy writer or a stale DevTools pin closes the same four-second lease.
-    rtc_epoch = native_rtc_policy_module(root).verify(root, target, nonce, leases)
-    return min(value['data']['epoch'] / 1000, rtc_epoch)
+    try:
+        require_eastern_system_timezone(target, monitor_self, identify=leases.identity,
+                                        same_identity=leases.same_identity)
+    except HostTimezoneError as error:
+        raise leases.LeaseError(error.code) from None
+    except Exception:
+        raise leases.LeaseError('native_system_timezone_unavailable') from None
+    require_native_claude_arguments(target, identify=leases.identity,
+                                    same_identity=leases.same_identity)
+    # Neither observation may renew the other's timestamp. A frozen main-process
+    # RTC proof or stale https://claude.ai renderer measurement closes the 4s lease.
+    proof = native_rtc_policy_module(root).verify_environment(root, target, nonce, leases)
+    return proof['checked_at']
 
 
 def _utc_timestamp(value):
@@ -649,9 +708,7 @@ def run_monitor(config_path, root=ROOT):
                     and record.get('source') == source and leases.alive(target))
         except Exception:
             return False
-    recovery = (NativeMinimizeRecovery(target, nonce, helper=lambda: helper_path(root),
-                                      alive=leases.alive, still_current=still_current_native)
-                if kind == 'native' else None)
+    recovery = None
     observation = (native_browser_policy_observation(root,target,value['controller'],value['status_path'],bootstrap=True)
                    if native_browser else {'checked_at': native_check(root, target, nonce), 'reason': 'verified'}
                    if kind == 'native' else browser_observation(
@@ -760,7 +817,10 @@ def active_monitor(kind, target, *, root=ROOT, verification_mode=None):
             current_source = 'native-helper-sha256:' + hashlib.sha256(helper_path(root).read_bytes()).hexdigest()
             if record.get('source') != current_source:
                 return None
-            native_rtc_policy_module(root).verify(root, target, record['nonce'], leases, now=now)
+            # The writer may publish while source pins are read. Validate RTC
+            # and live https://claude.ai page proof against current time.
+            native_rtc_policy_module(root).verify_environment(root, target, record['nonce'], leases)
+            now = time.time()
         if (record.get('schema') == 1 and record.get('kind') == kind
                 and leases.same_identity(target, record['target']) and leases.alive(target)
                 and leases.alive(record['monitor']) and value.get('schema') == 1

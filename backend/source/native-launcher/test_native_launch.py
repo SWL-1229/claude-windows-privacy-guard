@@ -198,8 +198,7 @@ class FakeBackend:
         self.events, self.existing, self.fail = [], existing, fail
         self.h = FakeHold(self.events, foreign=foreign, recovered=recovered)
         self.acquired = True
-        self.verify_results = [good() if existing else good('null')]
-        self.real_results = [good(), good()]
+        self.real_results = [good()]
         self.exit_ok, self.no_main_ok = True, True
         self.published = []
 
@@ -213,6 +212,11 @@ class FakeBackend:
         self.events.append('preflight')
         return dict(TARGET) if self.existing else None
 
+    def check_cold_inspector_port(self):
+        self.events.append('check-port')
+        if self.fail == 'check-port':
+            raise m.LaunchError('native_rtc_inspector_port_denied')
+
     def hold(self):
         return self.h
 
@@ -220,25 +224,47 @@ class FakeBackend:
         self.events.append('services')
         return {'gate': 1, 'core': 2, 'dns_tcp': 3, 'dns_udp': 3}
 
+    def verify_host_timezone(self):
+        self.events.append('host-tz')
+        if self.fail == 'host-tz':
+            raise m.LaunchError('wrong_timezone')
+
+    def require_existing_native_rtc(self, target):
+        self.events.append('existing-native-rtc')
+        assert target == TARGET
+        if self.fail == 'existing-native-rtc':
+            raise m.LaunchError('native_rtc_restart_required')
+        return good()
+
+    def prepare_native_rtc(self, target, hold):
+        self.events.append('prepare-native-rtc')
+        assert target == TARGET and hold is self.h and self.h.owned
+        if self.fail == 'prepare-native-rtc':
+            raise m.LaunchError('native_rtc_setup_failed')
+
+    def reload_main(self, target):
+        self.events.append('reload-main')
+        assert target == TARGET and not self.h.owned
+        if self.fail == 'reload-main':
+            raise m.LaunchError('helper_failed')
+
     def activate_environment_monitor(self, target, hold):
         self.events.append('environment-monitor')
         if self.fail == 'environment-monitor':
             raise m.LaunchError('environment_monitor_not_ready')
-        return {'kind': 'native', 'monitor_pid': 700, 'lease_seconds': 4.0}
+        return {'kind': 'native', 'monitor_pid': 700, 'nonce': 'a' * 32, 'lease_seconds': 4.0}
+
+    def confirm_cold_monitor(self, target, expected):
+        self.events.append('confirm-monitor')
+        if self.fail == 'confirm-monitor':
+            raise m.LaunchError('environment_monitor_not_ready')
+        return '192.0.2.10'
 
     def fresh_exit(self):
         self.events.append('fresh-exit')
         if self.fail == 'fresh-exit':
             raise m.LaunchError('exit_not_allowed')
         return '192.0.2.10'
-
-    def prepare_native_rtc(self, target, hold):
-        assert target == TARGET and hold is self.h and hold.owned
-        self.events.append('native-rtc-before-release')
-
-    def require_existing_native_rtc(self, target):
-        assert target == TARGET
-        self.events.append('existing-native-rtc-verified')
 
     def internal_exit_probe(self):
         self.events.append('internal-probe')
@@ -257,19 +283,6 @@ class FakeBackend:
         assert startup_hold is self.h and self.h.owned
         self.events.append('await-main')
         return dict(TARGET)
-
-    def helper(self, command, identity):
-        assert identity == TARGET
-        self.events.append(command)
-        if self.fail == command:
-            raise m.LaunchError('helper_failed')
-        if command in {'disable-js', 'configure'} and not self.existing:
-            assert self.h.owned
-        if command == 'verify':
-            return self.verify_results.pop(0)
-        if command == 'inspect':
-            return {'windows': [{'kind': 'devtools-claude'}]}
-        return {}
 
     def wait_real_metadata(self, identity):
         self.events.append('wait-real')
@@ -296,15 +309,16 @@ class TransactionTests(unittest.TestCase):
         b = FakeBackend()
         result = m.apply(b)
         self.assertTrue(result['ok'])
-        for first, second in [('fresh-exit', 'hold-acquire'), ('hold-acquire', 'launch'),
-                              ('disable-js', 'configure'), ('configure', 'verify'),
-                              ('verify', 'internal-probe'), ('internal-probe', 'hold-release'),
-                              ('hold-release', 'reload'), ('wait-real', 'enable-js'),
-                              ('enable-js', 'park-monitor-bottom')]:
+        for first, second in [('fresh-exit', 'host-tz'), ('host-tz', 'hold-acquire'),
+                              ('hold-acquire', 'launch'), ('launch', 'await-main'),
+                              ('await-main', 'prepare-native-rtc'), ('prepare-native-rtc', 'internal-probe'),
+                              ('internal-probe', 'hold-release'), ('hold-release', 'reload-main'),
+                              ('reload-main', 'wait-real'), ('wait-real', 'environment-monitor'),
+                              ('environment-monitor', 'confirm-monitor')]:
             self.assertLess(b.events.index(first), b.events.index(second), (first, second))
-        self.assertEqual(b.events.count('reload'), 2)
         self.assertFalse(b.h.exists)
         self.assertTrue(result['persistent_environment_lease'])
+        self.assertFalse(result['devtools_kept_attached'])
         self.assertFalse(result['all_renderer_zero_window_proven'])
 
     def test_foreign_hold_not_removed_or_services_touched(self):
@@ -323,25 +337,29 @@ class TransactionTests(unittest.TestCase):
         self.assertNotIn('launch', b.events)
         self.assertNotIn('hold-acquire', b.events)
 
-    def test_wrong_offline_metadata_never_releases_before_shutdown(self):
-        b = FakeBackend()
-        wrong = good('null')
-        wrong['timeZone'] = 'Asia/Shanghai'
-        b.verify_results = [wrong]
+    def test_host_timezone_failure_does_not_launch_or_create_hold(self):
+        b = FakeBackend(fail='host-tz')
+        r = m.apply(b)
+        self.assertEqual(r['code'], 'wrong_timezone')
+        self.assertNotIn('launch', b.events)
+        self.assertNotIn('hold-acquire', b.events)
+
+    def test_failed_offline_native_rtc_never_releases_before_shutdown(self):
+        b = FakeBackend(fail='prepare-native-rtc')
         r = m.apply(b)
         self.assertFalse(r['ok'])
-        self.assertLess(b.events.index('enable-js'), b.events.index('normal-exit'))
+        self.assertEqual(r['code'], 'native_rtc_setup_failed')
         self.assertLess(b.events.index('normal-exit'), b.events.index('hold-release'))
-        self.assertNotIn('reload', b.events)
+        self.assertNotIn('reload-main', b.events)
 
     def test_failed_internal_probe_cannot_release_for_navigation(self):
         b = FakeBackend(fail='internal-probe')
         r = m.apply(b)
         self.assertFalse(r['ok'])
-        self.assertNotIn('reload', b.events)
+        self.assertNotIn('reload-main', b.events)
         self.assertLess(b.events.index('normal-exit'), b.events.index('hold-release'))
 
-    def test_wrong_remote_metadata_reacquires_before_js_restore(self):
+    def test_wrong_remote_metadata_reacquires_before_normal_exit(self):
         b = FakeBackend()
         bad = good()
         bad['timeZone'] = 'Asia/Shanghai'
@@ -351,11 +369,10 @@ class TransactionTests(unittest.TestCase):
         releases = [i for i, e in enumerate(b.events) if e == 'hold-release']
         acquires = [i for i, e in enumerate(b.events) if e == 'hold-acquire']
         self.assertGreater(acquires[-1], releases[0])
-        self.assertLess(acquires[-1], b.events.index('enable-js'))
-        self.assertLess(b.events.index('enable-js'), b.events.index('normal-exit'))
+        self.assertLess(acquires[-1], b.events.index('normal-exit'))
 
     def test_failed_normal_exit_keeps_hold(self):
-        b = FakeBackend(fail='configure')
+        b = FakeBackend(fail='prepare-native-rtc')
         b.exit_ok = False
         r = m.apply(b)
         self.assertFalse(r['ok'])
@@ -369,38 +386,14 @@ class TransactionTests(unittest.TestCase):
         self.assertTrue(r['ok'])
         self.assertEqual(r['mode'], 'reused-existing-session')
         self.assertTrue(r['startup_before_controller_unverified'])
-        for action in ('hold-acquire', 'launch', 'disable-js', 'enable-js', 'reload', 'normal-exit'):
+        for action in ('hold-acquire', 'launch', 'reload-main', 'normal-exit'):
             self.assertNotIn(action, b.events)
 
-    def test_existing_wrong_reconfigured_without_reload_or_js_toggle(self):
-        b = FakeBackend(existing=True)
-        wrong = good()
-        wrong['language'] = 'zh-CN'
-        b.verify_results = [wrong, good()]
-        r = m.apply(b)
-        self.assertTrue(r['ok'])
-        self.assertEqual(r['mode'], 'reconfigured-existing-session')
-        self.assertLess(b.events.index('hold-acquire'), b.events.index('configure'))
-        self.assertLess(b.events.index('configure'), b.events.index('hold-release'))
-        for action in ('launch', 'disable-js', 'enable-js', 'reload', 'normal-exit'):
-            self.assertNotIn(action, b.events)
-
-    def test_existing_error_page_preserves_work_and_hold(self):
-        b = FakeBackend(existing=True)
-        b.verify_results = [good('null'), good('null')]
+    def test_existing_without_native_rtc_fails_without_closing_app(self):
+        b = FakeBackend(existing=True, fail='existing-native-rtc')
         r = m.apply(b)
         self.assertFalse(r['ok'])
-        self.assertEqual(r['code'], 'existing_error_page')
-        self.assertTrue(r['offline_hold_retained'])
-        self.assertTrue(b.h.exists)
-        self.assertNotIn('normal-exit', b.events)
-        self.assertNotIn('reload', b.events)
-
-    def test_existing_configuration_failure_does_not_close_app(self):
-        b = FakeBackend(existing=True, fail='configure')
-        b.verify_results = [good('null')]
-        r = m.apply(b)
-        self.assertFalse(r['ok'])
+        self.assertEqual(r['code'], 'native_rtc_restart_required')
         self.assertTrue(r['offline_hold_retained'])
         self.assertNotIn('normal-exit', b.events)
 
@@ -419,14 +412,6 @@ class TransactionTests(unittest.TestCase):
         self.assertEqual(r['mode'], 'already-running')
         self.assertEqual(b.events, [])
 
-    def test_park_failure_reblocks_existing_without_closing(self):
-        b = FakeBackend(existing=True, fail='park-monitor-bottom')
-        r = m.apply(b)
-        self.assertFalse(r['ok'])
-        self.assertTrue(b.h.exists)
-        self.assertTrue(r['offline_hold_retained'])
-        self.assertNotIn('normal-exit', b.events)
-
     def test_launch_failure_keeps_hold_despite_empty_instant_snapshot(self):
         b = FakeBackend(fail='launch')
         r = m.apply(b)
@@ -439,7 +424,7 @@ class TransactionTests(unittest.TestCase):
     def test_late_main_without_captured_identity_keeps_hold(self):
         b = FakeBackend()
         def late_main(startup_hold=None):
-            self.assertIs(startup_hold,b.h)
+            self.assertIs(startup_hold, b.h)
             b.events.append('late-main-not-yet-visible')
             raise m.LaunchError('new_main_not_found')
         b.await_main = late_main
@@ -450,7 +435,7 @@ class TransactionTests(unittest.TestCase):
         self.assertNotIn('normal-exit', b.events)
         self.assertNotIn('hold-release', b.events)
 
-    def test_unknown_block_keeps_js_disabled_and_attempts_exact_exit(self):
+    def test_unknown_block_attempts_exact_exit_and_marks_block_unknown(self):
         b = FakeBackend()
         bad = good()
         bad['timeZone'] = 'Asia/Shanghai'
@@ -466,7 +451,6 @@ class TransactionTests(unittest.TestCase):
         r = m.apply(b)
         self.assertFalse(r['ok'])
         self.assertTrue(r['block_unknown'])
-        self.assertNotIn('enable-js', b.events)
         self.assertIn('normal-exit', b.events)
         self.assertTrue(r['new_session_exited_normally'])
         self.assertLess(b.events.index('hold-acquire-io-error'), b.events.index('normal-exit'))
@@ -477,8 +461,8 @@ class TransactionTests(unittest.TestCase):
         r = m.apply(b, progress=stages.append)
         self.assertTrue(r['ok'])
         self.assertEqual(stages[0], 'preflight')
-        self.assertLess(stages.index('disable-js'), stages.index('release-for-html-only'))
-        self.assertLess(stages.index('real-page-js-disabled'), stages.index('enable-js'))
+        self.assertLess(stages.index('offline-native-rtc'), stages.index('release-for-html-only'))
+        self.assertLess(stages.index('release-for-html-only'), stages.index('final-real-page-check'))
 
 
 class BackendOfflineTests(unittest.TestCase):
@@ -543,15 +527,19 @@ class BackendOfflineTests(unittest.TestCase):
                 with self.assertRaisesRegex(m.LaunchError, 'service_identity_mismatch'):
                     b.check_services(snapshot)
 
-    def test_launch_environment_is_restored_after_success_and_failure(self):
+    def test_launch_environment_does_not_mutate_parent_or_enable_devtools(self):
         for failure in (False, True):
             b = self.backend()
-            observed = []
+            b.candidate = Path(TARGET['image'])
+            observed_child_env = []
+            original_popen = Mock(side_effect=lambda cmd, *a, **kw: (observed_child_env.append(kw.get('env', {})), Mock(pid=500))[1])
+            submodule = SimpleNamespace(Popen=original_popen)
             def fake_launch():
-                observed.append(m.os.environ.get('CLAUDE_DEV_TOOLS'))
+                submodule.Popen([str(b.candidate), '--proxy-server=http://127.0.0.1:17894'])
                 if failure:
                     raise ValueError('fake failure')
-            b.guard.launch.side_effect = fake_launch
+            b.guard = SimpleNamespace(subprocess=submodule, launch=fake_launch)
+            b.created_process_identity = Mock(return_value=dict(TARGET))
             with patch.dict(m.os.environ, {'CLAUDE_DEV_TOOLS': 'previous-value'}):
                 if failure:
                     with self.assertRaises(ValueError):
@@ -559,29 +547,40 @@ class BackendOfflineTests(unittest.TestCase):
                 else:
                     b.launch()
                 self.assertEqual(m.os.environ['CLAUDE_DEV_TOOLS'], 'previous-value')
-            self.assertEqual(observed, ['undocked'])
+            self.assertNotIn('CLAUDE_DEV_TOOLS', observed_child_env[0])
+            self.assertEqual(observed_child_env[0]['TZ'], 'America/Denver')
 
     def test_internal_probe_is_fixed_connect_and_ignores_no_proxy(self):
         b = self.backend()
         b.guard.configured_allowlist.return_value = {'192.0.2.10'}
-        with patch.object(m, 'one_held_fixed_exit_attempt', return_value=('192.0.2.10', {'result':'verified'})) as make:
-            with patch.dict(m.os.environ, {'NO_PROXY': '*'}):
-                self.assertEqual(b.internal_exit_probe(), '192.0.2.10')
-        self.assertIs(make.call_args.args[0], b.guard)
-        self.assertEqual(make.call_args.args[1], 'cloudflare_trace')
-        self.assertLessEqual(make.call_args.args[2], m.HELD_EXIT_ATTEMPT_BUDGET)
-        self.assertFalse(b.exit_preflight_diagnostic['permission_granted'])
+        b.guard.parse_fixed_exit_body.return_value = '192.0.2.10'
+        connection, response = Mock(sock=None), Mock()
+        response.status = 200
+        response.read1.side_effect = [b'ip=192.0.2.10\n', b'']
+        connection.getresponse.return_value = response
+        b.guard._FixedProbeHTTPSConnection = Mock(return_value=connection)
+        with patch.dict(m.os.environ, {'NO_PROXY': '*'}):
+            self.assertEqual(b.internal_exit_probe(), '192.0.2.10')
+        self.assertEqual(b.guard._FixedProbeHTTPSConnection.call_args.args, ('127.0.0.1', 17895))
+        connection.set_tunnel.assert_called_once_with('www.cloudflare.com', 443)
+        self.assertEqual(connection.request.call_args.args[:2], ('GET', '/cdn-cgi/trace'))
         b.guard.verified_gate_for_launch.assert_not_called()
+        connection.close.assert_called_once()
 
     def test_internal_probe_rejects_other_ip_and_non_200(self):
-        for reason in ('outside_allowlist', 'http_status'):
-            with self.subTest(reason=reason):
+        for status, ip in ((200, '1.2.3.4'), (302, '192.0.2.10')):
+            with self.subTest(status=status):
                 b = self.backend()
-                with patch.object(m, 'one_held_fixed_exit_attempt', side_effect=m.HeldExitPolicyFailure(reason)) as make:
-                    with self.assertRaisesRegex(m.LaunchError, 'exit_not_allowed'):
-                        b.internal_exit_probe()
-                self.assertEqual(make.call_count, 1)
-                self.assertEqual(b.exit_preflight_diagnostic['result'], 'hard_failure')
+                b.guard.configured_allowlist.return_value = {'192.0.2.10'}
+                b.guard.parse_fixed_exit_body.return_value = ip
+                connection, response = Mock(sock=None), Mock()
+                response.status = status
+                response.read1.side_effect = [f'ip={ip}\n'.encode(), b'']
+                connection.getresponse.return_value = response
+                b.guard._FixedProbeHTTPSConnection = Mock(return_value=connection)
+                with self.assertRaisesRegex(m.LaunchError, 'exit_not_allowed'):
+                    b.internal_exit_probe()
+                connection.close.assert_called_once()
 
     def test_helper_grants_foreground_only_to_its_exact_child_and_passes_creation(self):
         b = self.backend()
@@ -746,78 +745,52 @@ class HelperReplyTests(unittest.TestCase):
 
 
 class NavigationWaitTests(unittest.TestCase):
-    def backend(self, responder):
+    def backend(self, env_responder):
         b = m.WindowsBackend.__new__(m.WindowsBackend)
         self.clock, self.events = [1000.0], []
         b.now = lambda: self.clock[0]
         def sleep(seconds):
             self.events.append(('sleep', seconds))
             self.clock[0] += seconds
-        def helper(command, identity):
+        def verify_env(identity, *, real_origin=True):
             self.assertEqual(identity, TARGET)
+            self.assertTrue(real_origin)
+            self.events.append(('verify-env', None))
+            return env_responder()
+        def helper(command, identity):
             self.events.append((command, None))
-            return responder(command)
-        b.sleep, b.helper = sleep, helper
+            return {'reloadRequested': True}
+        b.sleep, b.verify_native_environment, b.helper = sleep, verify_env, helper
         return b
 
-    def test_waits_for_real_devtools_then_settles_before_fresh_verify(self):
+    def test_waits_for_real_origin_from_native_runtime_proof(self):
         count = [0]
-        def responder(command):
-            if command == 'inspect':
-                count[0] += 1
-                return {'windows': [{'kind': 'devtools-error-page' if count[0] < 3 else 'devtools-claude'}]}
-            self.assertGreaterEqual(count[0], 3)
-            self.assertEqual(self.events[-2], ('sleep', .3))
+        def responder():
+            count[0] += 1
+            if count[0] < 3:
+                raise m.LaunchError('native_rtc_setup_failed')
             return dict(good(), epoch=self.clock[0] * 1000)
         b = self.backend(responder)
         result = b.wait_real_metadata(dict(TARGET))
         self.assertEqual(result['origin'], 'https://claude.ai')
-        self.assertEqual([e[0] for e in self.events].count('verify'), 1)
-        self.assertEqual([e for e in self.events if e == ('sleep', .4)], [('sleep', .4)] * 2)
-
-    def test_lost_nonce_during_navigation_is_bounded_retry(self):
-        verifies = [0]
-        def responder(command):
-            if command == 'inspect':
-                return {'windows': [{'kind': 'devtools-claude'}]}
-            verifies[0] += 1
-            if verifies[0] == 1:
-                raise m.LaunchError('helper_failed')
-            return dict(good(), epoch=self.clock[0] * 1000)
-        result = self.backend(responder).wait_real_metadata(dict(TARGET))
         self.assertEqual(result['timeZone'], 'America/Denver')
-        self.assertEqual(verifies[0], 2)
+        self.assertEqual(count[0], 3)
 
-    def test_error_page_wait_is_bounded_and_never_pastes_metadata(self):
-        def responder(command):
-            self.assertEqual(command, 'inspect')
-            return {'windows': [{'kind': 'devtools-error-page'}]}
+    def test_error_page_wait_is_bounded_and_triggers_single_reload_retry(self):
+        def responder():
+            raise m.LaunchError('native_rtc_setup_failed')
         b = self.backend(responder)
         with self.assertRaisesRegex(m.LaunchError, 'wrong_origin'):
             b.wait_real_metadata(dict(TARGET))
         self.assertGreaterEqual(self.clock[0], 1030)
-        self.assertLess(self.clock[0], 1030.5)
-        self.assertNotIn('verify', [e[0] for e in self.events])
+        self.assertEqual([e[0] for e in self.events].count('reload-main'), 1)
 
-    def test_explicit_paste_warning_is_not_retried(self):
-        def responder(command):
-            if command == 'inspect':
-                return {'windows': [{'kind': 'devtools-claude'}]}
-            raise m.LaunchError('console_paste_required')
-        b = self.backend(responder)
-        with self.assertRaisesRegex(m.LaunchError, 'console_paste_required'):
-            b.wait_real_metadata(dict(TARGET))
-        self.assertEqual([e[0] for e in self.events].count('verify'), 1)
-
-    def test_actual_wrong_timezone_is_not_treated_as_navigation_delay(self):
-        def responder(command):
-            if command == 'inspect':
-                return {'windows': [{'kind': 'devtools-claude'}]}
+    def test_actual_wrong_timezone_fails_when_returned(self):
+        def responder():
             return dict(good(), timeZone='Asia/Shanghai', epoch=self.clock[0] * 1000)
         b = self.backend(responder)
         with self.assertRaisesRegex(m.LaunchError, 'wrong_timezone'):
             b.wait_real_metadata(dict(TARGET))
-        self.assertEqual([e[0] for e in self.events].count('verify'), 1)
 
 
 class GuiDispatchTests(unittest.TestCase):

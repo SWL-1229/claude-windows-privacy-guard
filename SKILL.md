@@ -2,7 +2,7 @@
 name: claude-windows-privacy-guard
 description: 在 Windows 上查看 Claude 安全环境实时面板，检查或维护指定出口 IP 断网保护，或按授权清理 Claude/Anthropic 本地登录痕迹。适用于运行状态可视化、保护排查和定向清理；不用于服务端账号删除、指纹伪造或网站教程制作。
 metadata:
-  version: "1.3.0"
+  version: "1.4.0"
 ---
 
 # Claude 本地隐私、出口保护与运行状态

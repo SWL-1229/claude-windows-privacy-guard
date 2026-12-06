@@ -280,9 +280,9 @@ class Collector:
                     if kind == 'native':
                         checked = self.watchdog.native_check(self.root, record['target'], record['nonce'])
                         self.add(prefix+'runtime', group, title+'实际环境'+suffix, 'pass', '当前渲染页面验证通过',
-                                 '通过已校验哈希的只读 DevTools helper 读取当前 Live Expression；不是历史启动日志。',
+                                 '通过已校验哈希的原生主进程证明、实时页面元数据与系统时区／启动参数核对；不是历史启动日志。',
                                  'Claude 桌面当前页面 + 原生策略证明', measured=stamp(checked), ttl=4)
-                        for key, name, value in [('timezone','时区','America/New_York'),('language','语言','en-US')]:
+                        for key, name, value in [('timezone','时区','America/Denver'),('language','语言','en-US')]:
                             self.add(prefix+key, group, name+suffix, 'pass', value,
                                      '当前 Claude 顶层页面的实际值；原生组件、外部 MCP、云端 Cowork 不由此证明。',
                                      '已绑定桌面进程的实时页面值', measured=stamp(checked), ttl=4)
@@ -308,7 +308,7 @@ class Collector:
                         self.add(prefix+'runtime', group, title+'实际环境'+suffix, 'pass', '当前 Claude 页面完整加载',
                                  '向已绑定进程的现有控制器请求固定只读 QA；不重载页面、不读取页面正文或登录资料。',
                                  '当前页面 QA（所有已观察的受保护顶层页面）', measured=checked, ttl=4)
-                        for key,name,value in [('timezone','时区','America/New_York'),('language','语言','en-US')]:
+                        for key,name,value in [('timezone','时区','America/Denver'),('language','语言','en-US')]:
                             self.add(prefix+key, group, name+suffix, 'pass', value,
                                      '本次 QA 要求每个受保护页面 environmentMatches 为真。', '目标浏览器本次页面 QA', measured=checked, ttl=4)
                         rtc_ok = accepted_rtc(qa)

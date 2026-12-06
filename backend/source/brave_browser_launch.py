@@ -93,13 +93,38 @@ def existing(root):
     return None
 
 
+TRANSIENT_HEARTBEAT_CODES = frozenset((
+    'lease_io_lock_timeout',
+    'lease_record_sharing_violation',
+    'lease_record_access_denied',
+    'process_identity_unavailable',
+))
+
+
+def _is_transient_heartbeat_error(error):
+    if isinstance(error, leases.LeaseError):
+        return str(error) in TRANSIENT_HEARTBEAT_CODES
+    if isinstance(error, OSError):
+        return getattr(error, 'winerror', None) in (5, 32, 33)
+    return False
+
+
 def require_profile_unused(service, root):
     profile = os.path.normcase(str(root / 'browser-profiles/brave-claude'))
     rows = service.powershell("[pscustomobject]@{rows=@(Get-CimInstance Win32_Process -Filter \"Name='brave.exe'\" | Select-Object ProcessId,CommandLine)} | ConvertTo-Json -Depth 4 -Compress")['rows']
     if not isinstance(rows, list):
         return
     for row in rows:
-        args = service.guard.windows_command_line_args(row.get('CommandLine') or '')
+        cmd = row.get('CommandLine')
+        if not isinstance(cmd, str) or not cmd.strip():
+            pid = row.get('ProcessId')
+            try:
+                if type(pid) is int and pid > 0 and leases.identity(pid) is None:
+                    continue
+            except Exception:
+                pass
+            raise LaunchFailure('existing_environment_requires_restart')
+        args = service.guard.windows_command_line_args(cmd)
         if any(arg.startswith('--user-data-dir=') and os.path.normcase(arg.split('=', 1)[1]) == profile for arg in args):
             raise LaunchFailure('existing_environment_requires_restart')
 
@@ -155,12 +180,17 @@ def run(root, mutex):
     publish(status, baseline, target)
     stop = threading.Event()
     def heartbeat():
-        while not stop.wait(.4):
-            if not leases.alive(target):
-                return
+        transient_errors = 0
+        while not stop.wait(.15 if transient_errors else .4):
             try:
+                if not leases.alive(target):
+                    return
                 publish(status, baseline, target)
-            except Exception:
+                transient_errors = 0
+            except Exception as error:
+                if _is_transient_heartbeat_error(error) and transient_errors < 15:
+                    transient_errors += 1
+                    continue
                 return  # Watchdog/guard revoke stale evidence independently.
     thread = threading.Thread(target=heartbeat, daemon=True)
     thread.start()
@@ -184,7 +214,17 @@ def run(root, mutex):
             'fingerprint_overrides_installed': False, 'checked_at': stamp()})
         open_manual_page(runtime, root)
         mutex.release()
-        while leases.alive(target):
+        identity_errors = 0
+        while True:
+            try:
+                if not leases.alive(target):
+                    break
+                identity_errors = 0
+            except Exception as error:
+                if _is_transient_heartbeat_error(error) and identity_errors < 10:
+                    identity_errors += 1
+                else:
+                    break
             time.sleep(.5)
     finally:
         stop.set()

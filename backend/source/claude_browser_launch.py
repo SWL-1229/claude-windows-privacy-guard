@@ -430,6 +430,8 @@ def launch_failure_message(error):
         text='Claude 专用网关、核心或 DNS 服务未能就绪（shared_services_not_ready）。已尝试安全启动并核对进程身份；网络保护保留，没有改走其他出口。'
     elif error.code=='ingress_follower_not_ready':
         text='手动家宽链路尚未通过核验（ingress_follower_not_ready）。请在【Claude 手动链式（含家宽出口）】中手动连接入口与家宽出口；仅选中家宽、尚未连接链路时不会放行。网络保护保留。'
+    elif error.code=='edge_runtime_unavailable':
+        text='专用入口登记的 Edge 程序文件不可用，已停止启动。请确认 Edge 已完成更新，再核对专用入口的安装路径。'
     if error.code=='existing_page_health_not_verified':
         text='当前 Claude 页面健康检查未通过。专用窗口、登录资料和网络保护均保留；请切换检查加载状态，稍后再点入口。没有重载或关闭现有工作。'
     if error.code=='existing_native_policy_not_verified':

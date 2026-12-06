@@ -8,6 +8,7 @@ using System.Windows.Automation;
 using Accessibility;
 
 internal static partial class DevToolsUi {
+    const string MainInspectorToggleLabel = "Enable Main Process Debugger (localhost:6665)";
     static IntPtr MainInspectorWindow;
     static string MainInspectorStateMechanism;
     static readonly List<object> MainInspectorMenuAttempts=new List<object>();
@@ -48,7 +49,7 @@ internal static partial class DevToolsUi {
         if(item==null || !WithinNativeMainMenu(item) || item.Current.IsOffscreen || !item.Current.IsEnabled)
             throw new BridgeFailure("NativeMenuItemChanged");
         string name=item.Current.Name;
-        if(name!="开发者" && name!="Developer" && name!="Enable Main Process Debugger")
+        if(name!="开发者" && name!="Developer" && name!=MainInspectorToggleLabel)
             throw new BridgeFailure("NativeMenuItemUnexpected");
         var point=item.GetClickablePoint();
         var native=new NativeMenuAccessible();
@@ -159,11 +160,11 @@ internal static partial class DevToolsUi {
         }catch{return false;}
     }
 
-    static string LocalShellMenuRejection(AutomationElement item) {
+    static string LocalShellButtonRejection(AutomationElement item,string expectedName) {
         if(item==null)return "missing_button";
         var value=item.Current;
         if(value.ProcessId!=Pid)return "foreign_process";
-        if(value.ControlType!=ControlType.Button || value.Name!="Menu")return "wrong_button";
+        if(value.ControlType!=ControlType.Button || value.Name!=expectedName)return "wrong_button";
         if(value.IsOffscreen || !value.IsEnabled)return "button_unavailable";
         if(value.BoundingRectangle.Width<=0 || value.BoundingRectangle.Height<=0)return "empty_rectangle";
         bool document=false;AutomationElement ancestor=item;
@@ -189,23 +190,29 @@ internal static partial class DevToolsUi {
         return "local_shell_depth_or_main_missing";
     }
 
-    static AutomationElement LocalShellMenuButton(int waitMs) {
+    static string LocalShellMenuRejection(AutomationElement item) {
+        return LocalShellButtonRejection(item,"Menu");
+    }
+
+    static AutomationElement LocalShellButton(string expectedName,int waitMs,bool requireForeground) {
         long until=Clock.ElapsedMilliseconds+waitMs;
         do {
-            Foreground(MainInspectorWindow);
+            if(requireForeground)Foreground(MainInspectorWindow);
+            else { Alive();CheckWindow(MainInspectorWindow,false);NoModal(); }
             var matches=MainInspectorRoot().FindAll(TreeScope.Descendants,new AndCondition(
                 new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Button),
-                new PropertyCondition(AutomationElement.NameProperty,"Menu")));
+                new PropertyCondition(AutomationElement.NameProperty,expectedName)));
             if(matches.Count>16)throw new BridgeFailure("LocalShellMenuAmbiguous");
             AutomationElement found=null;int accepted=0;
             var rejected=new Dictionary<string,int>();
             foreach(AutomationElement item in matches) {
-                string reason=LocalShellMenuRejection(item);
+                string reason=LocalShellButtonRejection(item,expectedName);
                 if(reason=="accepted"){found=item;accepted++;}
                 else {int old;rejected.TryGetValue(reason,out old);rejected[reason]=old+1;}
             }
             if(accepted>1 || accepted==1 || Clock.ElapsedMilliseconds>=until) {
-                RecordMainMenuAttempt("local_shell_menu",matches.Count,0,0,0,0,rejected,accepted);
+                if(expectedName=="Menu")
+                    RecordMainMenuAttempt("local_shell_menu",matches.Count,0,0,0,0,rejected,accepted);
                 if(accepted>1)throw new BridgeFailure("LocalShellMenuAmbiguous");
                 if(accepted==1)return found;
                 return null;
@@ -214,12 +221,16 @@ internal static partial class DevToolsUi {
         }while(true);
     }
 
-    static void OpenLocalShellMenu() {
+    static AutomationElement LocalShellMenuButton(int waitMs) {
+        return LocalShellButton("Menu",waitMs,true);
+    }
+
+    static bool TryOpenLocalShellMenu(int waitMs) {
         // Observed cold/offline app: Left Alt may not open the native menu, but
         // this fixed button in the signed local frontend does. No remote page
         // button, arbitrary DOM command or coordinate fallback is permitted.
-        AutomationElement button=LocalShellMenuButton(1500);
-        if(button==null)throw new BridgeFailure("LocalShellMenuUnavailable");
+        AutomationElement button=LocalShellMenuButton(waitMs);
+        if(button==null)return false;
         Foreground(MainInspectorWindow);
         if(LocalShellMenuRejection(button)!="accepted")throw new BridgeFailure("LocalShellMenuChanged");
         AutomationElement current=LocalShellMenuButton(100);
@@ -228,6 +239,30 @@ internal static partial class DevToolsUi {
         if(!button.TryGetCurrentPattern(InvokePattern.Pattern,out action))throw new BridgeFailure("LocalShellMenuInvokeUnavailable");
         Foreground(MainInspectorWindow);
         ((InvokePattern)action).Invoke();
+        return true;
+    }
+
+    static void OpenLocalShellMenu() {
+        if(!TryOpenLocalShellMenu(1500))throw new BridgeFailure("LocalShellMenuUnavailable");
+    }
+
+    static object ReloadMain() {
+        // Invoke only the fixed Reload button inside Claude's signed local shell.
+        // No keyboard input, remote DOM access, or window activation is used.
+        Alive();
+        MainInspectorWindow=FindMainInspectorWindow();
+        CheckWindow(MainInspectorWindow,false);NoModal();
+        AutomationElement button=LocalShellButton("Reload",3500,false);
+        if(button==null)throw new BridgeFailure("LocalShellReloadUnavailable");
+        if(LocalShellButtonRejection(button,"Reload")!="accepted")throw new BridgeFailure("LocalShellReloadChanged");
+        AutomationElement current=LocalShellButton("Reload",100,false);
+        if(current==null || !Automation.Compare(button,current))throw new BridgeFailure("LocalShellReloadChanged");
+        object action;
+        if(!button.TryGetCurrentPattern(InvokePattern.Pattern,out action))throw new BridgeFailure("LocalShellReloadInvokeUnavailable");
+        Alive();CheckWindow(MainInspectorWindow,false);NoModal();
+        ((InvokePattern)action).Invoke();
+        return new {reloadRequested=true,source="official_local_shell_reload_button",
+            mainHwnd=MainInspectorWindow.ToInt64()};
     }
 
     static void RecordMainMenuAttempt(string target,int matches,int offscreen,int disabled,
@@ -262,7 +297,7 @@ internal static partial class DevToolsUi {
                 found=item;++count;
             }
             if(count>1 || count==1 || Clock.ElapsedMilliseconds>=until) {
-                RecordMainMenuAttempt(first=="Enable Main Process Debugger"?"main_debugger_toggle":"developer",
+                RecordMainMenuAttempt(first==MainInspectorToggleLabel?"main_debugger_toggle":"developer",
                     matches.Count,offscreen,disabled,wrongType,empty,rejections,count);
                 if(count>1)throw new BridgeFailure("NativeMenuItemAmbiguous");
                 if(count==1)return found;
@@ -295,7 +330,7 @@ internal static partial class DevToolsUi {
     }
 
     static int MainInspectorCheckedState(AutomationElement item) {
-        if(item==null || !WithinNativeMainMenu(item) || item.Current.Name!="Enable Main Process Debugger" ||
+        if(item==null || !WithinNativeMainMenu(item) || item.Current.Name!=MainInspectorToggleLabel ||
             item.Current.IsOffscreen || !item.Current.IsEnabled)
             throw new BridgeFailure("MainInspectorItemChanged");
         object pattern;
@@ -370,18 +405,17 @@ internal static partial class DevToolsUi {
         Foreground(MainInspectorWindow);
         var developer=MainNativeMenuItem("开发者","Developer",100);
         if(developer==null) {
-            // Parent observed Left Alt opening the native app menu. This is
-            // directed only at the exact pinned main HWND, never DevTools.
-            Keys(MainInspectorWindow,false,0x12);
-            developer=MainNativeMenuItem("开发者","Developer",2500);
+            if(TryOpenLocalShellMenu(3500))
+                developer=MainNativeMenuItem("开发者","Developer",2500);
         }
         if(developer==null) {
-            OpenLocalShellMenu();
+            // Fallback to Left Alt on builds where the native menu bar opens on Alt.
+            Keys(MainInspectorWindow,false,0x12);
             developer=MainNativeMenuItem("开发者","Developer",2500);
         }
         if(developer==null)throw new BridgeFailure("DeveloperMenuUnavailable");
         InvokeMainNativeMenuItem(developer);
-        var toggle=MainNativeMenuItem("Enable Main Process Debugger",null,2500);
+        var toggle=MainNativeMenuItem(MainInspectorToggleLabel,null,2500);
         if(toggle==null)throw new BridgeFailure("MainInspectorMenuUnavailable");
         int before=MainInspectorCheckedState(toggle);
         bool invoke=MainInspectorShouldInvoke(before,enable);
@@ -415,7 +449,7 @@ internal static partial class DevToolsUi {
 }
 
 internal static partial class DevToolsUi {
-    const string InspectorNoticeText = "Inspector session is active. Please open Chrome DevTools (chrome://inspect) in a browser of your choice.";
+    const string InspectorNoticeText = "Inspector session is active. Open Chrome DevTools (chrome://inspect) in a browser of your choice, and add localhost:6665 under Configure.";
     static object InspectorNoticeDiagnostic;
     static bool InspectorNoticeOpenCaptured;
     static long InspectorNoticeOpenBirth,InspectorNoticeOpenStarted;
@@ -440,7 +474,7 @@ internal static partial class DevToolsUi {
         if(!value.ForegroundIsDialog)return "foreground_changed";
         if(value.ForbiddenNodes!=0 || value.UnknownClientNodes!=0)return "unexpected_client_controls";
         if(value.MessageMatches!=1 || value.MessageId!="ContentText" || value.Message!=InspectorNoticeText)return "message_mismatch";
-        if(value.ActionButtons!=1 || !value.ButtonType || value.ButtonId!="CommandButton_1" || value.ButtonName!="确定")return "button_mismatch";
+        if(value.ActionButtons!=1 || !value.ButtonType || value.ButtonId!="CommandButton_1" || (value.ButtonName!="确定" && value.ButtonName!="OK"))return "button_mismatch";
         if(!value.ButtonVisible || !value.ButtonEnabled || !value.ButtonInvoke)return "button_unavailable";
         return "accepted";
     }
@@ -562,7 +596,7 @@ internal static partial class DevToolsUi {
             nativeOwnerIsNone=value.NativeOwner==0,openInvocationVerified=value.OpenInvocationVerified,newHandle=value.NoticeNewHandle,
             messageExact=value.Message==InspectorNoticeText,messageIdExact=value.MessageId=="ContentText",
             matchingMessages=value.MessageMatches,actionButtons=value.ActionButtons,
-            buttonExact=value.ButtonName=="确定" && value.ButtonId=="CommandButton_1",
+            buttonExact=(value.ButtonName=="确定" || value.ButtonName=="OK") && value.ButtonId=="CommandButton_1",
             forbiddenNodes=value.ForbiddenNodes,unknownClientNodes=value.UnknownClientNodes,
             foregroundIsNotice=value.ForegroundIsDialog,rejection=InspectorNoticeRejection(value)
         };

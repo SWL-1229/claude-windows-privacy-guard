@@ -43,7 +43,7 @@ internal static partial class DevToolsUi {
     static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
     static readonly Stopwatch Clock = Stopwatch.StartNew();
     static readonly HashSet<string> Commands = new HashSet<string>(new string[] {
-        "inspect", "configure", "verify", "disable-js", "enable-js", "reload", "hide", "show",
+        "inspect", "configure", "verify", "disable-js", "enable-js", "reload", "reload-main", "hide", "show",
         "arm-monitor", "poll-monitor", "network-check", "park-monitor", "park-monitor-bottom",
         "arm-live", "poll-live", "recover-minimized-monitor", "inspect-js-state", "main-inspector", "main-inspector-close", "inspect-main-inspector-menu"
     });
@@ -181,14 +181,67 @@ internal static partial class DevToolsUi {
         }
         return count;
     }
+    static object ForegroundLossDiagnostic;
+    static string ConfigureStep;
+    static string ConfigureForegroundKind(IntPtr window) {
+        if(window==IntPtr.Zero)return "none";
+        uint owner; GetWindowThreadProcessId(window,out owner);
+        if(owner==Pid)return "claude";
+        if(owner==0)return "other";
+        try {
+            using(var process=Process.GetProcessById((int)owner)) {
+                switch(process.ProcessName.ToLowerInvariant()) {
+                    case "python": case "pythonw": return "python";
+                    case "codex": return "codex";
+                    case "explorer": return "shell";
+                    case "applicationframehost": return "application_frame";
+                    case "chrome": case "msedge": case "brave": return "browser";
+                    case "windowsterminal": case "conhost": return "terminal";
+                }
+            }
+        } catch(ArgumentException) {} catch(InvalidOperationException) {}
+        return "other";
+    }
+    static int ForegroundSettleBudget(string command,string initialForeground) {
+        // GetForegroundWindow may briefly return NULL during activation.
+        // Poll passively and proceed only once the exact target owns focus.
+        if(initialForeground=="none")return 1800;
+        return command=="disable-js" || command=="enable-js" ? 1200 : 0;
+    }
+    static string ForegroundOwnerKind(IntPtr window) {
+        if(window==IntPtr.Zero)return "none";
+        uint owner;GetWindowThreadProcessId(window,out owner);
+        return owner==Pid ? "claude" : "other";
+    }
+    static bool IsExpectedForeground(IntPtr expected,IntPtr foreground) {
+        if(foreground==expected)return true;
+        // Chromium's own HTML select popup can temporarily hold foreground.
+        uint owner;GetWindowThreadProcessId(foreground,out owner);
+        return owner==Pid && GetWindow(foreground,4)==expected &&
+               WindowClass(foreground)=="Chrome_WidgetWin_0" && Title(foreground).Length==0;
+    }
     static void Foreground(IntPtr w) {
-        CheckWindow(w, w == Dev); NoModal();
-        IntPtr foreground = GetForegroundWindow();
-        if (foreground == w) return;
-        // A native HTML select popup may be the foreground window temporarily.
-        uint owner; GetWindowThreadProcessId(foreground, out owner);
-        if (owner == Pid && GetWindow(foreground, 4) == w &&
-            WindowClass(foreground) == "Chrome_WidgetWin_0" && Title(foreground).Length == 0) return;
+        CheckWindow(w,w==Dev);NoModal();
+        IntPtr current=GetForegroundWindow();
+        if(IsExpectedForeground(w,current))return;
+        string initial=ForegroundOwnerKind(current);
+        int budget=ForegroundSettleBudget(Command,initial);
+        long started=Clock.ElapsedMilliseconds;
+        // Never activate a window or send input while waiting. A short OS focus
+        // transition can settle on its own; the exact target still must pass.
+        while(Clock.ElapsedMilliseconds-started<budget) {
+            Thread.Sleep(40);
+            CheckWindow(w,w==Dev);NoModal();
+            current=GetForegroundWindow();
+            if(IsExpectedForeground(w,current))return;
+        }
+        ForegroundLossDiagnostic=Command=="configure"
+            ? (object)new {target=w==Dev?"devtools":"main",initialForeground=initial,
+                lastForeground=ForegroundOwnerKind(current),settleBudgetMs=budget,
+                configureStep=ConfigureStep,foregroundCategory=ConfigureForegroundKind(current)}
+            : new {target=w==Dev?"devtools":"main",
+                initialForeground=initial,lastForeground=ForegroundOwnerKind(current),
+                settleBudgetMs=budget};
         throw new BridgeFailure("UserChangedForeground");
     }
     static void Activate(IntPtr w, bool devtools) {
@@ -294,6 +347,7 @@ internal static partial class DevToolsUi {
         AutomationElement e = Find(new AndCondition(
             new PropertyCondition(AutomationElement.AutomationIdProperty,id),
             new PropertyCondition(AutomationElement.IsEnabledProperty,true)),id+"-enabled",10000);
+        if (String.Equals(Value(e),value,StringComparison.Ordinal)) return;
         Set(e, value); Chord(Dev, 9);
         string confirmed = Value(e);
         if (!String.Equals(confirmed, value, StringComparison.Ordinal)) {
@@ -318,9 +372,12 @@ internal static partial class DevToolsUi {
         return "";
     }
     static bool MenuCommand(string text, bool optional) {
+        if(Command=="configure")ConfigureStep="open_sensors_command_menu";
         Chord(Dev, 0x11, 0x10, 0x50); // Ctrl+Shift+P.
         AutomationElement prompt = ByName("Quick open prompt", "command-menu");
+        if(Command=="configure")ConfigureStep="write_sensors_command";
         Set(prompt, ">" + text);
+        if(Command=="configure")ConfigureStep="confirm_sensors_command";
         long until = Clock.ElapsedMilliseconds + 3500;
         while (Clock.ElapsedMilliseconds < until) {
             Foreground(Dev);
@@ -343,11 +400,45 @@ internal static partial class DevToolsUi {
         if (optional) return false;
         throw new BridgeFailure("CommandNotFound:" + text);
     }
+    static void CheckPreferencesTarget() {
+        // These UIA calls address a verified, scoped element directly. No
+        // global keys, mouse coordinates, or active-window fallback is used.
+        CheckWindow(Dev,true);
+        NoModal();
+    }
+    static bool IsSettingsToolbarLabel(string name) {
+        return name == "Settings" || name == "Settings (F1)" ||
+               (name!=null && name.Length<=64 &&
+                (name == "Settings - F1" || name.StartsWith("Settings - F1 - ",StringComparison.Ordinal)));
+    }
+    static bool TryOpenPreferencesFromToolbar() {
+        CheckPreferencesTarget();
+        var inspector=Root();
+        var matches=inspector.FindAll(TreeScope.Descendants,
+            new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Button));
+        AutomationElement button=null;
+        int owner=inspector.Current.ProcessId;
+        foreach(AutomationElement item in matches) {
+            var state=item.Current;
+            if(state.ProcessId!=owner || state.IsOffscreen || !state.IsEnabled || !IsSettingsToolbarLabel(state.Name))continue;
+            if(button!=null)return false;
+            button=item;
+        }
+        object action;
+        if(button==null || !button.TryGetCurrentPattern(InvokePattern.Pattern,out action))return false;
+        CheckPreferencesTarget();
+        var latest=button.Current;
+        if(latest.ProcessId!=owner || latest.IsOffscreen || !latest.IsEnabled ||
+           !IsSettingsToolbarLabel(latest.Name))
+            throw new BridgeFailure("PreferencesToolbarChanged");
+        ((InvokePattern)action).Invoke();
+        return true;
+    }
     static AutomationElement VisiblePreferencesPane() {
         // Chromium's HTML id is not always exposed as UIA AutomationId. The
         // one allowed fallback is the actually observed exact accessible name
         // of the Preferences tabpanel, still inside the pinned inspector HWND.
-        Foreground(Dev);
+        CheckPreferencesTarget();
         var byId = Root().FindAll(TreeScope.Descendants,
             new PropertyCondition(AutomationElement.AutomationIdProperty, "preferences-tab-content"));
         AutomationElement found = null;
@@ -401,7 +492,7 @@ internal static partial class DevToolsUi {
     }
     static void WaitForPreferencesPane() {
         AutomationElement pane=WaitBoundedAvailability<AutomationElement>(
-            delegate { Foreground(Dev); return VisiblePreferencesPane(); },
+            VisiblePreferencesPane,
             delegate { return Clock.ElapsedMilliseconds; },Thread.Sleep,3500);
         if(pane==null)throw new BridgeFailure("PreferencesPaneNotVisible");
     }
@@ -416,15 +507,20 @@ internal static partial class DevToolsUi {
             new PropertyCondition(AutomationElement.IsEnabledProperty, true)));
         if (matches.Count != 1)
             throw new BridgeFailure("JavaScriptCheckboxMissingOrAmbiguous");
-        return matches[0];
+        var checkbox = matches[0];
+        if (checkbox.Current.ProcessId != preferences.Current.ProcessId ||
+            checkbox.Current.ProcessId != Root().Current.ProcessId)
+            throw new BridgeFailure("JavaScriptCheckboxOwnerChanged");
+        return checkbox;
     }
-    static ToggleState ReadJavaScriptCheckbox() {
-        Foreground(Dev);
-        AutomationElement checkbox = ExactJavaScriptCheckbox();
+    static TogglePattern JavaScriptTogglePattern(AutomationElement checkbox) {
         object pattern;
         if (!checkbox.TryGetCurrentPattern(TogglePattern.Pattern, out pattern))
             throw new BridgeFailure("JavaScriptCheckboxToggleUnavailable");
-        ToggleState value = ((TogglePattern)pattern).Current.ToggleState;
+        return (TogglePattern)pattern;
+    }
+    static ToggleState ReadJavaScriptCheckbox() {
+        ToggleState value = JavaScriptTogglePattern(ExactJavaScriptCheckbox()).Current.ToggleState;
         if (value != ToggleState.On && value != ToggleState.Off)
             throw new BridgeFailure("JavaScriptCheckboxIndeterminate");
         return value;
@@ -456,7 +552,7 @@ internal static partial class DevToolsUi {
         return true;
     }
     static AutomationElement ExactSettingsDialog(AutomationElement preferences) {
-        Foreground(Dev);
+        CheckPreferencesTarget();
         AutomationElement inspector=Root();
         AutomationElement node=preferences;
         for(int depth=0;node!=null && depth<20;++depth) {
@@ -500,7 +596,7 @@ internal static partial class DevToolsUi {
         // SettingsScreen supplies the observed Settings heading and
         // Dialog.addCloseButton exposes the exact accessible label "Close".
         // Scope to that pane's ancestor, never other DevTools tab/drawer Xs.
-        Foreground(Dev);
+        CheckPreferencesTarget();
         AutomationElement dialog=ExactSettingsDialog(preferences);
         var buttons=dialog.FindAll(TreeScope.Descendants,new AndCondition(
             new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Button),
@@ -515,7 +611,7 @@ internal static partial class DevToolsUi {
         object invoke;
         if(!close.TryGetCurrentPattern(InvokePattern.Pattern,out invoke))
             throw new BridgeFailure("PreferencesCloseInvokeUnavailable");
-        Foreground(Dev);
+        CheckPreferencesTarget();
         ((InvokePattern)invoke).Invoke();
     }
     static void CloseJavaScriptPreferences() {
@@ -532,8 +628,10 @@ internal static partial class DevToolsUi {
         // rollback instead of sending Ctrl+Shift+P into a covering dialog.
         bool reusedPreferences=VisiblePreferencesPane()!=null;
         if(!reusedPreferences) {
-            SelectConsole();
-            MenuCommand("Show Preferences", false);
+            if(!TryOpenPreferencesFromToolbar()) {
+                SelectConsole();
+                MenuCommand("Show Preferences", false);
+            }
             WaitForPreferencesPane();
         }
         ToggleState initial = ReadJavaScriptCheckbox();
@@ -542,25 +640,18 @@ internal static partial class DevToolsUi {
         bool changed = false;
         if (requested.HasValue && initial != wanted) {
             AutomationElement checkbox = ExactJavaScriptCheckbox();
-            if (checkbox.Current.IsOffscreen) {
-                object scroll;
-                if (!checkbox.TryGetCurrentPattern(ScrollItemPattern.Pattern, out scroll))
-                    throw new BridgeFailure("JavaScriptCheckboxCannotScrollIntoView");
-                Foreground(Dev);
-                ((ScrollItemPattern)scroll).ScrollIntoView();
-                Thread.Sleep(150);
-                checkbox = ExactJavaScriptCheckbox();
+            TogglePattern toggle = JavaScriptTogglePattern(checkbox);
+            if (!Automation.Compare(checkbox, ExactJavaScriptCheckbox()))
+                throw new BridgeFailure("JavaScriptCheckboxChanged");
+            ToggleState current = toggle.Current.ToggleState;
+            if (current != initial && current != wanted)
+                throw new BridgeFailure("JavaScriptCheckboxIndeterminate");
+            if (current == initial) {
+                // TogglePattern addresses the control directly. Its scroll
+                // position is irrelevant; no pointer or keyboard input is sent.
+                toggle.Toggle();
+                changed = true;
             }
-            if (checkbox.Current.IsOffscreen)
-                throw new BridgeFailure("JavaScriptCheckboxNotVisible");
-            object toggle;
-            if (!checkbox.TryGetCurrentPattern(TogglePattern.Pattern, out toggle))
-                throw new BridgeFailure("JavaScriptCheckboxToggleUnavailable");
-            Foreground(Dev);
-            // At most one direct, exact checkbox state change. No Enter/click
-            // fallback or repeated toggle if acknowledgement is delayed.
-            ((TogglePattern)toggle).Toggle();
-            changed = true;
         }
         int stable = 0;
         long until = Clock.ElapsedMilliseconds + 6000;
@@ -578,7 +669,6 @@ internal static partial class DevToolsUi {
             preferencesPaneLocator=PreferencesPaneLocator,
             preferencesReused=reusedPreferences,preferencesCloseMethod=PreferencesCloseMethod,
             backendExecutionSeparatelyVerified=false};
-        SelectConsole();
         return disabled;
     }
     static void JsState(bool disabled) {
@@ -716,12 +806,28 @@ internal static partial class DevToolsUi {
         if(!WaitCustomLocation(3500)) throw new BridgeFailure("CustomLocationNotSelected");
     }
     static void Configure() {
-        MenuCommand("Show Sensors", false);
+        ConfigureStep="locate_sensors_panel";
+        var panel = Root().FindAll(TreeScope.Descendants,
+            new PropertyCondition(AutomationElement.AutomationIdProperty,"location-select"));
+        bool open = false;
+        foreach(AutomationElement item in panel) {
+            if(item.Current.IsOffscreen || !item.Current.IsEnabled ||
+               item.Current.ControlType!=ControlType.ComboBox)continue;
+            if(open)throw new BridgeFailure("AmbiguousSensorsPanel");
+            open=true;
+        }
+        if(!open)MenuCommand("Show Sensors", false);
+        ConfigureStep="select_custom_location";
         SelectCustomLocation();
-        SetField("latitude-input", "39.9526");
-        SetField("longitude-input", "-75.1652");
+        ConfigureStep="write_latitude";
+        SetField("latitude-input", "39.7392");
+        ConfigureStep="write_longitude";
+        SetField("longitude-input", "-104.9903");
+        ConfigureStep="write_timezone";
         SetField("timezone-input", "America/Denver");
+        ConfigureStep="write_language";
         SetField("locale-input", "en-US");
+        ConfigureStep="select_console";
         SelectConsole();
     }
     static bool IsOther(string value) { return value == "Other\u2026" || value == "Other..."; }
@@ -816,6 +922,45 @@ internal static partial class DevToolsUi {
         // in the selected inspected page, not in a Worker or frontend context.
         return MonitorMetadata(nonce);
     }
+    static T RunBoundedMta<T>(Func<T> work, int timeoutMs, string timeoutError) {
+        T result = default(T);
+        Exception failure = null;
+        var done = new ManualResetEventSlim(false);
+        var worker = new Thread(() => {
+            try { result = work(); }
+            catch (Exception ex) { failure = ex; }
+            finally { done.Set(); }
+        });
+        worker.IsBackground = true;
+        worker.SetApartmentState(ApartmentState.MTA);
+        worker.Start();
+        if (!done.Wait(timeoutMs)) throw new BridgeFailure(timeoutError);
+        if (failure != null) {
+            if (failure is BridgeFailure) throw failure;
+            throw new BridgeFailure("UiaQueryFailed");
+        }
+        return result;
+    }
+    static Dictionary<string,object> ReadLiveOnce(string anchor,string prefix,string nonce) {
+        AutomationElement own=Root().FindFirst(TreeScope.Descendants,
+            new PropertyCondition(AutomationElement.NameProperty,anchor));
+        if(own==null) return null;
+        // MatchSubstring is an official UIA condition since Windows 10 1809.
+        // It is intentionally not a broad console/text enumeration: only
+        // preview strings containing this exact JSON nonce prefix are read.
+        var matches=Root().FindAll(TreeScope.Descendants,
+            new PropertyCondition(AutomationElement.NameProperty,prefix,(PropertyConditionFlags)2));
+        if(matches.Count>32)throw new BridgeFailure("LiveExpressionResultAmbiguous");
+        Dictionary<string,object> latest=null;long epoch=0;
+        foreach(AutomationElement item in matches) {
+            var value=ParseOwnMessage(item.Current.Name,nonce);
+            if(value!=null) {
+                long stamp=Convert.ToInt64(value["epoch"],CultureInfo.InvariantCulture);
+                if(stamp>epoch){latest=value;epoch=stamp;}
+            }
+        }
+        return latest ?? new Dictionary<string,object>();
+    }
     static Dictionary<string,object> ReadLive(string nonce,int milliseconds,bool foreground) {
         string expression=LiveMetadataExpression(nonce);
         string anchor="Remove expression: "+expression;
@@ -823,29 +968,17 @@ internal static partial class DevToolsUi {
         long until=Clock.ElapsedMilliseconds+milliseconds;
         do {
             Alive();if(foreground)Foreground(Dev);
-            AutomationElement own=Root().FindFirst(TreeScope.Descendants,
-                new PropertyCondition(AutomationElement.NameProperty,anchor));
-            if(own==null) {
+            var latest=RunBoundedMta(()=>ReadLiveOnce(anchor,prefix,nonce), 2500, "UiaPollTimeout");
+            if(latest==null) {
                 if(Clock.ElapsedMilliseconds<until){Thread.Sleep(100);continue;}
                 throw new BridgeFailure("LiveExpressionNotInstalled");
             }
-            // MatchSubstring is an official UIA condition since Windows 10 1809.
-            // It is intentionally not a broad console/text enumeration: only
-            // preview strings containing this exact JSON nonce prefix are read.
-            var matches=Root().FindAll(TreeScope.Descendants,
-                new PropertyCondition(AutomationElement.NameProperty,prefix,(PropertyConditionFlags)2));
-            if(matches.Count>32)throw new BridgeFailure("LiveExpressionResultAmbiguous");
-            Dictionary<string,object> latest=null;long epoch=0;
-            foreach(AutomationElement item in matches) {
-                var value=ParseOwnMessage(item.Current.Name,nonce);
-                if(value!=null) {
-                    long stamp=Convert.ToInt64(value["epoch"],CultureInfo.InvariantCulture);
-                    if(stamp>epoch){latest=value;epoch=stamp;}
-                }
+            if(latest.Count>0) {
+                long epoch=Convert.ToInt64(latest["epoch"],CultureInfo.InvariantCulture);
+                long now=(long)(DateTime.UtcNow-new DateTime(1970,1,1,0,0,0,DateTimeKind.Utc)).TotalMilliseconds;
+                if(Convert.ToString(latest["origin"],CultureInfo.InvariantCulture)=="https://claude.ai" && now-epoch>=0 && now-epoch<=4000)
+                    return latest;
             }
-            long now=(long)(DateTime.UtcNow-new DateTime(1970,1,1,0,0,0,DateTimeKind.Utc)).TotalMilliseconds;
-            if(latest!=null && Convert.ToString(latest["origin"],CultureInfo.InvariantCulture)=="https://claude.ai" && now-epoch>=0 && now-epoch<=4000)
-                return latest;
             if(Clock.ElapsedMilliseconds<until)Thread.Sleep(100);
         }while(Clock.ElapsedMilliseconds<until);
         throw new BridgeFailure("LiveExpressionMissingOrStale");
@@ -1162,7 +1295,7 @@ internal static partial class DevToolsUi {
         return requested;
     }
     static bool ForegroundCommand(string command) {
-        return Commands.Contains(command) && command!="inspect" && command!="inspect-main-inspector-menu" && command!="poll-live" &&
+        return Commands.Contains(command) && command!="inspect" && command!="inspect-main-inspector-menu" && command!="reload-main" && command!="poll-live" &&
             command!="poll-monitor" && command!="park-monitor" && command!="park-monitor-bottom" && command!="hide" &&
             command!="recover-minimized-monitor";
     }
@@ -1287,6 +1420,7 @@ internal static partial class DevToolsUi {
             object result;
             if (Command == "inspect") result=Inspect();
             else if(Command=="inspect-main-inspector-menu")result=MainInspectorMenuDiagnostic();
+            else if(Command=="reload-main")result=ReloadMain();
             else if(Command=="main-inspector" || Command=="main-inspector-close")
                 result=MainInspector(Command=="main-inspector");
             else if(Command=="recover-minimized-monitor") result=RecoverMinimized(args[3],args[4]);
@@ -1351,6 +1485,7 @@ internal static partial class DevToolsUi {
                 diagnostic=new {menuAttempts=MainInspectorMenuAttempts.ToArray(),
                     foreground=ActivationForegroundMetadata(),mainWindow=MenuDiagnosticWindow(MainInspectorWindow),
                     inspectorNotice=InspectorNoticeDiagnostic};
+            if(ex.Message=="UserChangedForeground"&&ForegroundLossDiagnostic!=null)diagnostic=ForegroundLossDiagnostic;
             Result(false,ex.Message,diagnostic); return 2;
         }
         catch (Exception ex) { Result(false,"ProviderFailure:"+ex.GetType().Name,null); return 2; }
